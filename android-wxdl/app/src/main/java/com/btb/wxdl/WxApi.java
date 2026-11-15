@@ -25,8 +25,10 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 public final class WxApi {
 
@@ -60,7 +62,8 @@ public final class WxApi {
                 body,
                 cookie,
                 "https://yuanbao.tencent.com",
-                "https://yuanbao.tencent.com/chat/");
+                "https://yuanbao.tencent.com/chat/",
+                yuanbaoHeaders());
         JSONObject data = parseResult.optJSONObject("data");
         if (data == null) {
             throw new IllegalStateException("元宝没有返回 data：" + parseResult);
@@ -93,7 +96,7 @@ public final class WxApi {
                 + "&entry_scene=0&eid=" + URLEncoder.encode(eid, "UTF-8");
 
         JSONObject feed = postJson(
-                feedUrl, feedBody, "", "https://channels.weixin.qq.com", referer);
+                feedUrl, feedBody, "", "https://channels.weixin.qq.com", referer, null);
         feed.put("_playable_url", playableUrl);
         feed.put("_share_url", shareUrl);
         return feed;
@@ -331,8 +334,40 @@ public final class WxApi {
         }
     }
 
+    private static Map<String, String> yuanbaoHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+        headers.put("sec-ch-ua",
+                "\"Chromium\";v=\"148\", \"Google Chrome\";v=\"148\", \"Not/A)Brand\";v=\"99\"");
+        headers.put("sec-ch-ua-mobile", "?0");
+        headers.put("sec-ch-ua-platform", "\"macOS\"");
+        headers.put("Sec-Fetch-Dest", "empty");
+        headers.put("Sec-Fetch-Mode", "cors");
+        headers.put("Sec-Fetch-Site", "same-origin");
+        headers.put("t-userid", "b9575f6b0a8c4a55a08096904a5ef20a");
+        headers.put("x-agentid", "naQivTmsDa/cf4d0079-ed1b-4c55-a3f3-2ca1379727d1");
+        headers.put("x-commit-tag", "72282a0d");
+        headers.put("x-device-id", "1921b001708100d7fa31002b9646bd0cc15a3e2e1f");
+        headers.put("x-hy106", "");
+        headers.put("x-hy92", "e963067ffa31002b9646bd0c03000008b1951a");
+        headers.put("x-hy93", "1921b001708100d7fa31002b9646bd0cc15a3e2e1f");
+        headers.put("x-id", "b9575f6b0a8c4a55a08096904a5ef20a");
+        headers.put("x-instance-id", "5");
+        headers.put("x-language", "zh-CN");
+        headers.put("x-os_version", "Mac OS(10.15.7)-Blink");
+        headers.put("x-platform", "mac");
+        headers.put("x-requested-with", "XMLHttpRequest");
+        headers.put("x-source", "web");
+        headers.put("x-web-third-source", "main");
+        headers.put("x-webdriver", "0");
+        headers.put("x-webversion", "2.69.0");
+        headers.put("x-ybuitest", "0");
+        return headers;
+    }
+
     private static JSONObject postJson(String url, JSONObject body, String cookie,
-                                       String origin, String referer) throws Exception {
+                                       String origin, String referer,
+                                       Map<String, String> extraHeaders) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
@@ -345,6 +380,11 @@ public final class WxApi {
         conn.setRequestProperty("User-Agent", UA);
         if (cookie != null && !cookie.trim().isEmpty()) {
             conn.setRequestProperty("Cookie", cookie.trim());
+        }
+        if (extraHeaders != null) {
+            for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                conn.setRequestProperty(entry.getKey(), entry.getValue());
+            }
         }
         try (OutputStream out = conn.getOutputStream()) {
             out.write(body.toString().getBytes(StandardCharsets.UTF_8));
