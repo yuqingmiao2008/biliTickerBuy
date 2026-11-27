@@ -216,7 +216,9 @@ def sale_lead_seconds() -> float:
         ms = float(raw)
     except (TypeError, ValueError):
         ms = 0.0
-    return max(0.0, min(ms, 200.0)) / 1000.0
+    # Negative values delay the request (safer when offset uncertainty is high);
+    # positive values fire early (only after measuring the one-way latency).
+    return max(-200.0, min(ms, 200.0)) / 1000.0
 
 
 def measure_tcp_rtt(host: str = "show.bilibili.com", port: int = 443, samples: int = 3) -> float | None:

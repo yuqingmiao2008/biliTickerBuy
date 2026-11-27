@@ -11,8 +11,8 @@ import requests
 
 DEFAULT_NTP_SERVERS = (
     "ntp.aliyun.com",
-    "ntp.tencent.com",
     "cn.ntp.org.cn",
+    "ntp.tencent.com",
     "time.cloudflare.com",
 )
 

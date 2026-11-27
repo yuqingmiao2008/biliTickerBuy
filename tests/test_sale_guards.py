@@ -39,6 +39,10 @@ def test_sale_lead_seconds_parses_and_clamps(monkeypatch):
     assert buy_helpers.sale_lead_seconds() == 0.02
     monkeypatch.setenv("BTB_SALE_LEAD_MS", "9999")
     assert buy_helpers.sale_lead_seconds() == 0.2
+    monkeypatch.setenv("BTB_SALE_LEAD_MS", "-20")
+    assert buy_helpers.sale_lead_seconds() == -0.02
+    monkeypatch.setenv("BTB_SALE_LEAD_MS", "-9999")
+    assert buy_helpers.sale_lead_seconds() == -0.2
     monkeypatch.setenv("BTB_SALE_LEAD_MS", "abc")
     assert buy_helpers.sale_lead_seconds() == 0.0
 
