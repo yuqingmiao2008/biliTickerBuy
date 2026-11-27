@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import datetime
 import math
+import os
+import socket
 import time
 from collections.abc import Callable
 from typing import Any
@@ -65,6 +67,71 @@ def build_payment_result_with_fallback(
         return build_payment_result(_request, order_id), None
     except Exception as exc:
         return build_order_detail_payment_result(order_id), exc
+
+
+def verify_order_ticket(
+    _request: BiliRequest,
+    order_id: int | str,
+    tickets_info: dict,
+) -> tuple[bool | None, str]:
+    """Best-effort post-create check that the order matches the pinned SKU.
+
+    Returns True when a comparable field matched, False on an explicit mismatch,
+    None when the API exposed nothing usable (network/param error). A False must
+    stop automatic payment; None should only warn.
+    """
+    expected_sku = str(tickets_info.get("sku_id"))
+    expected_screen = str(tickets_info.get("screen_id"))
+    try:
+        expected_money = int(tickets_info.get("pay_money") or 0)
+    except (TypeError, ValueError):
+        expected_money = 0
+    try:
+        response = _request.get(
+            f"{BASE_URL}/api/ticket/order/getPayParam?order_id={order_id}"
+        )
+        if response is None:
+            return None, "订单票种校验：请求未返回响应，跳过"
+        data = response.json()
+    except Exception as exc:
+        return None, f"订单票种校验请求失败（不阻断）: {exc}"
+    if int(data.get("errno", data.get("code", -1))) != 0:
+        return None, (
+            f"订单票种校验接口返回 {data.get('errno', data.get('code'))}，跳过校验"
+        )
+    payload = data.get("data") or {}
+    if not isinstance(payload, dict):
+        return None, "订单票种校验：接口未返回 data，跳过"
+    checked = False
+    for key in ("sku_id", "skuId"):
+        if key in payload:
+            checked = True
+            if str(payload[key]) != expected_sku:
+                return False, (
+                    f"订单票种不匹配：期望 sku {expected_sku}，实际 {payload[key]}"
+                )
+    for key in ("screen_id", "screenId"):
+        if key in payload:
+            checked = True
+            if str(payload[key]) != expected_screen:
+                return False, (
+                    f"订单场次不匹配：期望 {expected_screen}，实际 {payload[key]}"
+                )
+    for key in ("pay_money", "total_money", "totalMoney", "total_price"):
+        if key in payload and expected_money:
+            checked = True
+            try:
+                actual_money = int(payload[key])
+            except (TypeError, ValueError):
+                continue
+            if actual_money != expected_money:
+                return False, (
+                    f"订单金额不匹配：期望 ¥{expected_money / 100:.2f}，"
+                    f"实际 ¥{actual_money / 100:.2f}"
+                )
+    if not checked:
+        return None, "订单票种校验：接口未返回 sku/金额字段，跳过（请付款前自行核对）"
+    return True, "订单票种校验通过"
 
 
 def format_countdown(seconds: float) -> str:
@@ -137,11 +204,43 @@ def _wait_for_page_gate(
         time.sleep(min(poll_interval_seconds, remaining))
 
 
+def sale_lead_seconds() -> float:
+    """Fire this many seconds before the sale timestamp.
+
+    Default 0 to stay on the safe side: hitting the API before the sale opens
+    returns 100041 and locks the account for ~5 minutes. Set BTB_SALE_LEAD_MS
+    (e.g. 10-20) only after measuring the one-way latency on the actual link.
+    """
+    raw = os.environ.get("BTB_SALE_LEAD_MS", "0")
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError):
+        ms = 0.0
+    return max(0.0, min(ms, 200.0)) / 1000.0
+
+
+def measure_tcp_rtt(host: str = "show.bilibili.com", port: int = 443, samples: int = 3) -> float | None:
+    """Best-effort TCP RTT (seconds), min of N connects. Warms DNS as a side effect."""
+    best: float | None = None
+    for _ in range(max(1, samples)):
+        start = time.perf_counter()
+        try:
+            sock = socket.create_connection((host, port), timeout=1.5)
+            elapsed = time.perf_counter() - start
+            sock.close()
+        except OSError:
+            continue
+        best = elapsed if best is None else min(best, elapsed)
+    return best
+
+
 def wait_until_start(
     time_start: str,
     warmup=None,
     *,
     page_status_check: Callable[[], Any] | None = None,
+    preflight_check: Callable[[], tuple[bool, str]] | None = None,
+    rtt_probe: Callable[[], float | None] | None = None,
     page_check_before_seconds: float = 0,
     page_timeout_seconds: float = 60,
     page_poll_interval_seconds: float = 0.5,
@@ -159,6 +258,29 @@ def wait_until_start(
             )
         return
 
+    # 开抢前重新对时：多采样 + 取最小 delay，降低非对称路径偏差
+    if hasattr(time_service, "sync_time"):
+        try:
+            ntp_servers = getattr(time_service, "ntp_servers", None)
+            time_service.sync_time(
+                check_bili=False,
+                attempts_per_server=3,
+                prefer_min_delay=True,
+                servers=list(ntp_servers[:2]) if ntp_servers else None,
+            )
+            yield {
+                "message": (
+                    "开抢前对时完成: offset={:+.5f}s, 不确定度±{:.1f}ms".format(
+                        time_service.get_timeoffset(),
+                        getattr(time_service, "offset_uncertainty", 0.0) * 1000,
+                    )
+                )
+            }
+        except TypeError:
+            time_service.sync_time(check_bili=False)
+        except Exception as exc:
+            yield {"message": f"开抢前对时失败（沿用旧偏移）: {exc}"}
+
     timeoffset = time_service.get_timeoffset()
     yield {"message": "0) 等待开始时间"}
     yield {
@@ -169,15 +291,19 @@ def wait_until_start(
     }
     bili_check = time_service.compute_bili_time_check(attempts=2, timeout=1.5)
     if bili_check is not None:
+        diff = bili_check.offset_center - timeoffset
         yield {
             "message": (
                 "会员购Date校验: "
-                f"与当前时间源差异约{bili_check.offset_center - timeoffset:+.3f}秒，"
+                f"与当前时间源差异约{diff:+.3f}秒，"
                 f"不确定度约±{bili_check.uncertainty_seconds:.3f}秒，"
-                f"RTT {bili_check.delay * 1000:.1f}ms"
+                f"RTT {bili_check.delay * 1000:.1f}ms（Date 只有秒级精度，仅作一致性校验）"
             )
         }
-        yield {"message": "倒计时默认使用会员购 Date 时间源。"}
+        if abs(diff) > 0.3:
+            yield {
+                "message": f"警告：NTP 与会员购 Date 相差 {diff:+.3f} 秒，请检查网络或时间源"
+            }
 
     for fmt in (
         "%Y-%m-%dT%H:%M:%S",
@@ -209,10 +335,25 @@ def wait_until_start(
             return getattr(time_service, "time_source", "unknown")
 
     yield {"message": f"倒计时时间源: {countdown_source()}"}
-    time_difference = target_time.timestamp() - countdown_now()
-    end_time = time.perf_counter() + time_difference
+    target_ts = target_time.timestamp()
+    lead_seconds = sale_lead_seconds()
+    anchor_wall = countdown_now()
+    anchor_perf = time.perf_counter()
+    end_time = anchor_perf + (target_ts - anchor_wall) - lead_seconds
+    yield {
+        "message": (
+            "倒计时锚点: NTP offset={:+.5f}s, 不确定度±{:.1f}ms, 提前量{:.0f}ms".format(
+                timeoffset,
+                getattr(time_service, "offset_uncertainty", 0.0) * 1000,
+                lead_seconds * 1000,
+            )
+        )
+    }
     next_report_at = float("inf")
     warmed = False
+    resynced = False
+    rtt_measured = False
+    preflight_done = False
     page_ready = False
     page_next_check_at = 0.0
     last_countdown_seconds: int | None = None
@@ -240,6 +381,58 @@ def wait_until_start(
                         poll_interval_seconds=page_poll_interval_seconds,
                     )
             return
+        if not preflight_done and preflight_check is not None and remaining <= 300:
+            preflight_done = True
+            try:
+                ok, message = preflight_check()
+            except Exception as exc:
+                ok, message = False, f"开抢前校验异常: {exc}"
+            yield {"message": message}
+            if not ok:
+                yield {"message": "开抢前校验未通过，任务中止"}
+                return
+        if not resynced and remaining <= 60:
+            resynced = True
+            if hasattr(time_service, "sync_time"):
+                try:
+                    ntp_servers = getattr(time_service, "ntp_servers", None)
+                    time_service.sync_time(
+                        check_bili=False,
+                        attempts_per_server=3,
+                        prefer_min_delay=True,
+                        servers=list(ntp_servers[:2]) if ntp_servers else None,
+                    )
+                    timeoffset = time_service.get_timeoffset()
+                    anchor_wall = countdown_now()
+                    anchor_perf = time.perf_counter()
+                    end_time = (
+                        anchor_perf + (target_ts - anchor_wall) - lead_seconds
+                    )
+                    remaining = end_time - time.perf_counter()
+                    yield {
+                        "message": (
+                            "开抢前 60s 重新对时: offset={:+.5f}s, 不确定度±{:.1f}ms".format(
+                                timeoffset,
+                                getattr(time_service, "offset_uncertainty", 0.0)
+                                * 1000,
+                            )
+                        )
+                    }
+                except Exception as exc:
+                    yield {"message": f"开抢前重新对时失败（沿用旧偏移）: {exc}"}
+        if not rtt_measured and remaining <= 30 and rtt_probe is not None:
+            rtt_measured = True
+            try:
+                rtt = rtt_probe()
+            except Exception:
+                rtt = None
+            if rtt:
+                yield {
+                    "message": (
+                        f"网络 RTT≈{rtt * 1000:.0f}ms（单程≈{rtt * 500:.0f}ms），"
+                        f"当前提前量 {sale_lead_seconds() * 1000:.0f}ms"
+                    )
+                }
         countdown_seconds = max(0, math.ceil(remaining))
         countdown_text = format_countdown(remaining)
         if countdown_seconds != last_countdown_seconds:
@@ -288,7 +481,12 @@ def wait_until_start(
                     "countdown_seconds": countdown_seconds,
                 }
             next_report_at = next_countdown_report_at(countdown_seconds)
-        time.sleep(min(0.5, remaining))
+        if remaining > 0.05:
+            time.sleep(min(0.5, max(0.001, remaining - 0.003)))
+        else:
+            # 最后 50ms 自旋，避免 time.sleep 过冲吞掉几毫秒
+            while time.perf_counter() < end_time:
+                pass
 
 
 def build_token_payload(tickets_info: dict) -> dict:

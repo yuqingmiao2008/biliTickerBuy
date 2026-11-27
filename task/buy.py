@@ -34,6 +34,7 @@ from util.h2client.constants import H2CLIENT_CONNECTIONS_PER_SOURCE_IP
 from task.buy_helpers import (
     BASE_URL as base_url,
     build_payment_result_with_fallback,
+    build_order_detail_payment_result as _build_order_detail_payment_result,
     build_token_payload as _build_token_payload,
     create_order_terminal_rule as _create_order_terminal_rule,
     extract_order_id as _extract_order_id,
@@ -41,8 +42,10 @@ from task.buy_helpers import (
     format_status_result as _format_status_result,
     handle_proxy_failure as _handle_proxy_failure,
     is_create_success as _is_create_success,
+    measure_tcp_rtt as _measure_tcp_rtt,
     prepare_create_request as _prepare_create_request,
     summarize_non_json_response as _summarize_non_json_response,
+    verify_order_ticket as _verify_order_ticket,
     wait_until_start as _wait_until_start,
 )
 from task.page_gate import (
@@ -63,6 +66,41 @@ from util.request.exceptions import BiliConnectionError, BiliRateLimitError
 
 
 LOCAL_FANOUT_PROXY_STRATEGY = "local_fanout"
+
+
+def verify_ticket_selection(_request, tickets_info: dict) -> tuple[bool, str]:
+    """Re-check the pinned SKU against the live project before the sale.
+
+    The order payload is bound to sku_id, so this is a safety net against a
+    stale config (ticket removed/renamed between selection and sale). It must
+    never fall back to another ticket.
+    """
+    project_id = int(tickets_info["project_id"])
+    sku_id = str(tickets_info["sku_id"])
+    screen_id = str(tickets_info["screen_id"])
+    try:
+        payload = fetch_project_payload(_request, project_id)
+    except Exception as exc:
+        return False, f"开抢前校验失败：拉取项目详情失败（{exc}）"
+    screens = payload.get("screen_list") if isinstance(payload, dict) else None
+    if not isinstance(screens, list):
+        return False, "开抢前校验失败：项目详情缺少 screen_list"
+    for screen in screens:
+        if not isinstance(screen, dict) or str(screen.get("id")) != screen_id:
+            continue
+        for ticket in screen.get("ticket_list") or []:
+            if not isinstance(ticket, dict) or str(ticket.get("id")) != sku_id:
+                continue
+            desc = ticket.get("desc") or ticket.get("sku_name") or ""
+            price = ticket.get("price")
+            return True, (
+                f"开抢前校验通过：{screen.get('name', '')} - {desc}"
+                f"（sku {sku_id}，价格 {price}）"
+            )
+    return False, (
+        f"开抢前校验失败：项目 {project_id} 场次 {screen_id} 下找不到 sku {sku_id}，"
+        "已中止（不会自动换票）"
+    )
 
 
 @dataclass(slots=True)
@@ -579,6 +617,21 @@ def buy_stream(config: BuyConfig):
 
     refresh_hot_and_warm()
 
+    try:
+        preflight_ok, preflight_message = verify_ticket_selection(
+            _request, tickets_info
+        )
+    except Exception as exc:
+        preflight_ok, preflight_message = False, f"开抢前校验异常: {exc}"
+    yield emit("status", preflight_message)
+    if not preflight_ok and not str(config.time_start or "").strip():
+        yield emit(
+            "error",
+            preflight_message,
+            BuyStreamUpdate(status="failed", stage="开抢前校验失败"),
+        )
+        return
+
     yield emit(
         "proxy",
         f"当前代理: {_request.current_proxy_status()}",
@@ -596,6 +649,8 @@ def buy_stream(config: BuyConfig):
         config.time_start,
         warmup=refresh_hot_and_warm,
         page_status_check=page_status_check,
+        preflight_check=lambda: verify_ticket_selection(_request, tickets_info),
+        rtt_probe=lambda: _measure_tcp_rtt("show.bilibili.com", 443),
         page_check_before_seconds=page_check_before_seconds,
         page_timeout_seconds=page_timeout_seconds,
     ):
@@ -972,6 +1027,28 @@ def buy_stream(config: BuyConfig):
                     ),
                 )
                 order_id = request_result["data"]["orderId"]  # type: ignore
+                verify_ok, verify_message = _verify_order_ticket(
+                    _request, order_id, tickets_info
+                )
+                yield emit(
+                    "status",
+                    verify_message,
+                    BuyStreamUpdate(order_id=order_id),
+                )
+                if verify_ok is False:
+                    logger.error(f"订单票种校验失败，停止自动付款: {verify_message}")
+                    payment_result = _build_order_detail_payment_result(order_id)
+                    for payment_event in emit_payment_details(
+                        payment_result,
+                        status="failed",
+                    ):
+                        yield payment_event
+                    yield emit(
+                        "error",
+                        f"{verify_message}；已停止自动打开付款页，请手动核对订单后再付款",
+                        BuyStreamUpdate(status="failed", order_id=order_id),
+                    )
+                    break
                 payment_result, payment_error = build_payment_result_with_fallback(
                     _request, order_id
                 )

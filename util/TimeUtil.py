@@ -69,6 +69,8 @@ class TimeUtil:
         self.client = ntplib.NTPClient()
         self.timeoffset: float = 0
         self.time_source = "local"
+        self.offset_uncertainty: float = 0.0
+        self.last_sync_at: float = 0.0
         self.last_bili_check: BiliTimeCheck | None = None
 
     def compute_timeoffset(self) -> str:
@@ -87,12 +89,20 @@ class TimeUtil:
         attempts_per_server: int = 1,
         timeout: float = 1.2,
         primary_delay_threshold: float = 0.2,
+        servers: list[str] | tuple[str, ...] | None = None,
+        prefer_min_delay: bool = False,
     ) -> TimeSyncSample | None:
         """
         Compute local-reference offset from one or more NTP servers.
+
+        prefer_min_delay=True keeps sampling every server/attempt and returns the
+        single lowest-delay sample. That minimizes asymmetric-path bias, which is
+        what matters for a sale-time countdown; the default keeps the historical
+        fast-primary behaviour for cheap startup syncs.
         """
+        active_servers = list(servers) if servers else list(self.ntp_servers)
         samples: list[TimeSyncSample] = []
-        for server_index, server in enumerate(self.ntp_servers):
+        for server_index, server in enumerate(active_servers):
             for attempt in range(attempts_per_server):
                 try:
                     response = self.client.request(server, version=4, timeout=timeout)
@@ -113,14 +123,20 @@ class TimeUtil:
                     )
                 )
                 if (
-                    server_index == 0
+                    not prefer_min_delay
+                    and server_index == 0
                     and response.delay <= primary_delay_threshold
-                    and len(self.ntp_servers) > 1
+                    and len(active_servers) > 1
                 ):
                     return samples[0]
                 break
         if not samples:
             return None
+        if prefer_min_delay:
+            best = min(samples, key=lambda item: item.delay)
+            return TimeSyncSample(
+                source=best.source, offset=best.offset, delay=best.delay
+            )
         low_delay_samples = sorted(samples, key=lambda item: item.delay)[
             : max(1, min(3, len(samples)))
         ]
@@ -205,19 +221,33 @@ class TimeUtil:
         """
         return self.timeoffset
 
-    def sync_time(self, *, check_bili: bool = True) -> None:
-        sample = self.compute_ntp_sample()
+    def sync_time(
+        self,
+        *,
+        check_bili: bool = True,
+        attempts_per_server: int = 1,
+        prefer_min_delay: bool = False,
+        servers: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        sample = self.compute_ntp_sample(
+            attempts_per_server=attempts_per_server,
+            prefer_min_delay=prefer_min_delay,
+            servers=servers,
+        )
         if sample is None:
             self.set_timeoffset("error")
         else:
             self.timeoffset = sample.offset
+            self.offset_uncertainty = sample.delay / 2
+            self.last_sync_at = time.time()
             self.time_source = f"ntp:{sample.source}"
             logger.info(
                 "NTP时间同步成功: source={}, offset(local-reference)={:.5f}s, "
-                "delay={:.1f}ms",
+                "delay={:.1f}ms, uncertainty=±{:.1f}ms",
                 sample.source,
                 sample.offset,
                 sample.delay * 1000,
+                self.offset_uncertainty * 1000,
             )
         if check_bili:
             check = self.compute_bili_time_check()
@@ -240,14 +270,14 @@ class TimeUtil:
         return time.time() - self.timeoffset
 
     def countdown_now(self) -> float:
-        """Return the default wall time used for ticket countdowns."""
-        if self.last_bili_check is not None:
-            return time.time() - self.last_bili_check.offset_center
+        """Return the calibrated wall time used for ticket countdowns.
+
+        Always NTP-based. The HTTP Date header is second-precision and must not
+        be used as the countdown anchor (it would inject up to ±0.5s of error).
+        """
         return self.now()
 
     def countdown_time_source(self) -> str:
-        if self.last_bili_check is not None:
-            return "bili-date"
         return self.time_source
 
     def current_time_ms(self) -> int:

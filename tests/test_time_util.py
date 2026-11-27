@@ -25,7 +25,7 @@ def test_time_service_now_uses_calibrated_reference_time(monkeypatch):
     assert service.current_time_ms() == 100_250
 
 
-def test_countdown_now_prefers_bili_date_check(monkeypatch):
+def test_countdown_now_uses_ntp_not_bili_date(monkeypatch):
     monkeypatch.setattr(time_util_module.time, "time", lambda: 100.5)
     service = TimeUtil()
     service.set_timeoffset("0.25000")
@@ -37,8 +37,8 @@ def test_countdown_now_prefers_bili_date_check(monkeypatch):
         source_url="https://show.bilibili.com/api/ticket/project/listV2",
     )
 
-    assert service.countdown_now() == pytest.approx(99.75)
-    assert service.countdown_time_source() == "bili-date"
+    assert service.countdown_now() == pytest.approx(100.25)
+    assert service.countdown_time_source() == "ntp"
 
 
 def test_compute_ntp_sample_uses_low_delay_median():
