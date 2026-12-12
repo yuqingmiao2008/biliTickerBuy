@@ -497,19 +497,22 @@ class H2Connection:
                 end_stream=(pos >= len(body)),
             )
 
+    def prewarm(self) -> None:
+        self.connect()
+
     def _log_request(
         self,
         method: str,
         headers: list[tuple[str, str]],
         body: bytes,
     ) -> None:
-        logger.debug(
+        logger.opt(lazy=True).debug(
             "H2 request source_ip={} method={} path={} body_len={} header={}",
-            self.config.source_ip or "auto",
-            method,
-            _header_value(headers, ":path"),
-            len(body),
-            str({name: value for name, value in headers}),
+            lambda: self.config.source_ip or "auto",
+            lambda: method,
+            lambda: _header_value(headers, ":path"),
+            lambda: len(body),
+            lambda: str({name: value for name, value in headers}),
         )
 
     def _log_response(self, response: H2Response) -> None:

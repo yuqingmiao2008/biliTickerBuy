@@ -1,3 +1,4 @@
+import gc
 import json
 import os
 import random
@@ -32,6 +33,8 @@ from util.ErrorCodes import ErrorCodes
 from util.h2client.constants import H2CLIENT_CONNECTIONS_PER_SOURCE_IP
 from task.buy_helpers import (
     BASE_URL as base_url,
+    build_base_create_payload as _build_base_create_payload,
+    build_order_detail_payment_result,
     build_payment_result_with_fallback,
     build_token_payload as _build_token_payload,
     create_order_terminal_rule as _create_order_terminal_rule,
@@ -293,7 +296,7 @@ def buy_stream(config: BuyConfig):
         return BuyStreamEvent(
             kind=kind,
             message=message,
-            state=copy.deepcopy(state),
+            state=state.clone(),
             data=update.to_dict() if update is not None else {},
         )
 
@@ -590,9 +593,22 @@ def buy_stream(config: BuyConfig):
     # 失败只告警不阻断抢票（避免通知配置问题耽误抢票）。
     _precheck_notifiers(config.notifier_config)
 
+    project_id = tickets_info["project_id"]
+    prepare_url = f"{base_url}/api/ticket/order/prepare?project_id={project_id}"
+    create_url_base = f"{base_url}/api/ticket/order/createV2?project_id={project_id}"
+    detail_href_length = len(
+        f"https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id={project_id}"
+    )
+    user_agent_length = len(_request.get_user_agent())
+    base_create_payload = _build_base_create_payload(tickets_info)
+
+    def _final_connection_keepalive() -> None:
+        _request.prewarm_h2_connection(f"{base_url}/")
+
     for wait_state in _wait_until_start(
         config.time_start,
         warmup=refresh_hot_and_warm,
+        final_warmup=_final_connection_keepalive,
         page_status_check=page_status_check,
         page_check_before_seconds=page_check_before_seconds,
         page_timeout_seconds=page_timeout_seconds,
@@ -623,354 +639,382 @@ def buy_stream(config: BuyConfig):
                 ),
             ),
         )
-    while isRunning:
-        try:
-            request_result: dict | None = None
-            ticket_collection_t = time_service.current_time_ms()
-            ticket_state = init_ctoken_state(
-                browser_window_state=browser_window_state,
-                href_length=len(
-                    f"https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id={tickets_info['project_id']}"
-                ),
-                user_agent_length=len(_request.get_user_agent()),
-                ticket_collection_t=ticket_collection_t,
-            )
-            # if is_hot_project:
-            # hot
-            yield emit("stage", "开始准备订单", BuyStreamUpdate(stage="订单准备"))
-            prepare_ctoken_state = ticket_state.snapshot(now_ms=ticket_collection_t)
-            token_payload["token"] = prepare_ctoken_state.generate_prepare_ctoken()
-            request_result_normal = _request.post(
-                url=f"{base_url}/api/ticket/order/prepare?project_id={tickets_info['project_id']}",
-                data=token_payload,
-                isJson=True,
-            )
-
-            request_result = request_result_normal.json()
-            proxy_backoff.reset()
-            yield emit(
-                "status",
-                _format_status_result(
-                    "订单准备结果",
-                    request_result,  # type: ignore
-                ),
-            )
-            order_token = _extract_prepare_token(request_result)
-            if not order_token:
-                yield emit_reprepare("订单准备未返回有效 token")
-                continue
-            # else:
-            #     # normal
-            #     yield emit("status", None, BuyStreamUpdate(stage="订单准备"))
-            #     if use_local_token:
-            #         order_token = _build_order_token(tickets_info)
-            #         yield emit(
-            #             "status",
-            #             "已启用本地 token 模式，跳过 prepare",
-            #         )
-            #     else:
-            #         request_result_normal = _request.post(
-            #             url=f"{base_url}/api/ticket/order/prepare?project_id={tickets_info['project_id']}",
-            #             data=token_payload,
-            #             isJson=True,
-            #         )
-            #         request_result = request_result_normal.json()
-            #         proxy_backoff.reset()
-            #         yield emit(
-            #             "status",
-            #             _format_status_result("订单准备结果", request_result),
-            #         )
-            #         order_token = _extract_prepare_token(request_result)
-            #         if not order_token:
-            #             yield emit_reprepare("订单准备未返回有效 token")
-            #             time.sleep(request_interval / 1000)
-            #             continue
-
-            yield emit(
-                "stage",
-                "开始创建订单",
-                BuyStreamUpdate(
-                    stage="创建订单",
-                    attempt_current=None,
-                    attempt_total=effective_retry_limit,
-                ),
-            )
-            result = None
-            retry_outcome = RetryOutcome()
-            token_expired = False
-            terminal_result: tuple[int, dict, CreateOrderTerminalRule] | None = None
-            attempt = 1
-            while attempt <= effective_retry_limit:
-                batch_end = min(
-                    attempt + effective_batch_size - 1,
-                    effective_retry_limit,
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+        while isRunning:
+            try:
+                grab_start_perf = time.perf_counter()
+                request_result: dict | None = None
+                ticket_collection_t = time_service.current_time_ms()
+                ticket_state = init_ctoken_state(
+                    browser_window_state=browser_window_state,
+                    href_length=detail_href_length,
+                    user_agent_length=user_agent_length,
+                    ticket_collection_t=ticket_collection_t,
                 )
-                url, payload = _prepare_create_request(
-                    tickets_info,
-                    order_token,
-                    is_hot_project=is_hot_project,
-                    request_result=request_result,
-                    ticket_state=ticket_state,
+                prepare_ctoken_state = ticket_state.snapshot(now_ms=ticket_collection_t)
+                token_payload["token"] = prepare_ctoken_state.generate_prepare_ctoken()
+                t_prepare_start = time.perf_counter()
+                request_result_normal = _request.post(
+                    url=prepare_url,
+                    data=token_payload,
+                    isJson=True,
                 )
-                while attempt <= batch_end:
-                    if not isRunning:
-                        yield emit("status", "抢票结束")
-                        break
-                    should_sleep_before_next_attempt = False
-                    try:
-                        create_response = _request.post(
-                            url=url,
-                            data=payload,
-                            isJson=True,
-                        )
-                        ret = create_response.json()
-                        proxy_backoff.reset()
-                        err = int(ret.get("errno", ret.get("code")))
-                        retry_outcome.set_response(err, ret)
-                        _request.handle_100001(err)
-                        if _is_create_success(ret, err):
+                prepare_ms = (time.perf_counter() - t_prepare_start) * 1000.0
+
+                request_result = request_result_normal.json()
+                proxy_backoff.reset()
+                order_token = _extract_prepare_token(request_result)
+                if not order_token:
+                    yield emit(
+                        "status",
+                        _format_status_result(
+                            "订单准备结果",
+                            request_result,  # type: ignore
+                        ),
+                    )
+                    yield emit_reprepare("订单准备未返回有效 token")
+                    continue
+                # else:
+                #     # normal
+                #     yield emit("status", None, BuyStreamUpdate(stage="订单准备"))
+                #     if use_local_token:
+                #         order_token = _build_order_token(tickets_info)
+                #         yield emit(
+                #             "status",
+                #             "已启用本地 token 模式，跳过 prepare",
+                #         )
+                #     else:
+                #         request_result_normal = _request.post(
+                #             url=f"{base_url}/api/ticket/order/prepare?project_id={tickets_info['project_id']}",
+                #             data=token_payload,
+                #             isJson=True,
+                #         )
+                #         request_result = request_result_normal.json()
+                #         proxy_backoff.reset()
+                #         yield emit(
+                #             "status",
+                #             _format_status_result("订单准备结果", request_result),
+                #         )
+                #         order_token = _extract_prepare_token(request_result)
+                #         if not order_token:
+                #             yield emit_reprepare("订单准备未返回有效 token")
+                #             time.sleep(request_interval / 1000)
+                #             continue
+
+                result = None
+                create_ms = 0.0
+                retry_outcome = RetryOutcome()
+                token_expired = False
+                terminal_result: tuple[int, dict, CreateOrderTerminalRule] | None = None
+                attempt = 1
+                while attempt <= effective_retry_limit:
+                    batch_end = min(
+                        attempt + effective_batch_size - 1,
+                        effective_retry_limit,
+                    )
+                    url, payload = _prepare_create_request(
+                        tickets_info,
+                        order_token,
+                        is_hot_project=is_hot_project,
+                        request_result=request_result,
+                        ticket_state=ticket_state,
+                        base_payload=base_create_payload,
+                        create_url_base=create_url_base,
+                    )
+                    while attempt <= batch_end:
+                        if not isRunning:
+                            yield emit("status", "抢票结束")
+                            break
+                        should_sleep_before_next_attempt = False
+                        try:
+                            t_create_start = time.perf_counter()
+                            create_response = _request.post(
+                                url=url,
+                                data=payload,
+                                isJson=True,
+                            )
+                            create_ms = (time.perf_counter() - t_create_start) * 1000.0
+                            ret = create_response.json()
+                            proxy_backoff.reset()
+                            err = int(ret.get("errno", ret.get("code")))
+                            retry_outcome.set_response(err, ret)
+                            _request.handle_100001(err)
+                            if _is_create_success(ret, err):
+                                yield emit(
+                                    "success",
+                                    "创建订单成功",
+                                    BuyStreamUpdate(
+                                        attempt_current=attempt,
+                                        attempt_total=effective_retry_limit,
+                                    ),
+                                )
+                                result = (ret, err)
+                                break
                             yield emit(
-                                "success",
-                                "创建订单成功",
+                                "attempt",
+                                ErrorCodes.format_attempt_result(err, ret),
                                 BuyStreamUpdate(
                                     attempt_current=attempt,
                                     attempt_total=effective_retry_limit,
                                 ),
                             )
-                            result = (ret, err)
-                            break
-                        yield emit(
-                            "attempt",
-                            ErrorCodes.format_attempt_result(err, ret),
-                            BuyStreamUpdate(
-                                attempt_current=attempt,
-                                attempt_total=effective_retry_limit,
-                            ),
-                        )
-                        terminal_rule = _create_order_terminal_rule(err)
-                        if terminal_rule is not None:
-                            terminal_result = (err, ret, terminal_rule)
+                            terminal_rule = _create_order_terminal_rule(err)
+                            if terminal_rule is not None:
+                                terminal_result = (err, ret, terminal_rule)
+                                yield emit(
+                                    "status",
+                                    ErrorCodes.append_response_message(
+                                        err,
+                                        terminal_rule.message,
+                                        ret,
+                                    ),
+                                    BuyStreamUpdate(
+                                        attempt_current=attempt,
+                                        attempt_total=effective_retry_limit,
+                                        status=terminal_rule.status,
+                                    ),
+                                )
+                                break
+                            if err == 100051:
+                                yield emit_reprepare("token过期")
+                                token_expired = True
+                                break
+                            if err == 100034:
+                                yield emit(
+                                    "status",
+                                    f"更新票价为：{ret['data']['pay_money'] / 100}",
+                                    BuyStreamUpdate(
+                                        attempt_current=attempt,
+                                        attempt_total=effective_retry_limit,
+                                    ),
+                                )
+                                tickets_info["pay_money"] = ret["data"]["pay_money"]
+                                base_create_payload["pay_money"] = ret["data"][
+                                    "pay_money"
+                                ]
+                            should_sleep_before_next_attempt = True
+                        except JSONDecodeError as exc:
+                            handled_412 = yield from handle_non_json_response(
+                                "创建订单接口",
+                                create_response,
+                                attempt=attempt,
+                            )
+                            if not handled_412:
+                                retry_outcome.set_exception(exc)
+                        except BiliRateLimitError as e:
+                            retry_outcome.set_exception(e)
                             yield emit(
-                                "status",
-                                ErrorCodes.append_response_message(
-                                    err,
-                                    terminal_rule.message,
-                                    ret,
+                                "attempt",
+                                (
+                                    f"{e}，延迟 {rate_limit_delay_ms}ms 后继续"
+                                    if rate_limit_delay_ms > 0
+                                    else str(e)
                                 ),
                                 BuyStreamUpdate(
                                     attempt_current=attempt,
                                     attempt_total=effective_retry_limit,
-                                    status=terminal_rule.status,
                                 ),
                             )
-                            break
-                        if err == 100051:
-                            yield emit_reprepare("token过期")
-                            token_expired = True
-                            break
-                        if err == 100034:
+                            if rate_limit_delay_ms > 0:
+                                time.sleep(rate_limit_delay_ms / 1000)
+                            continue  # 不需要sleep
+                        except RequestException as e:
+                            retry_outcome.set_exception(e)
+                            for message in handle_proxy_failure(
+                                f"创建订单请求异常({e.__class__.__name__})",
+                                attempt=attempt,
+                            ):
+                                yield message
                             yield emit(
-                                "status",
-                                f"更新票价为：{ret['data']['pay_money'] / 100}",
+                                "attempt",
+                                str(e),
                                 BuyStreamUpdate(
                                     attempt_current=attempt,
                                     attempt_total=effective_retry_limit,
                                 ),
                             )
-                            tickets_info["pay_money"] = ret["data"]["pay_money"]
-                        should_sleep_before_next_attempt = True
-                    except JSONDecodeError as exc:
-                        handled_412 = yield from handle_non_json_response(
-                            "创建订单接口",
-                            create_response,
-                            attempt=attempt,
-                        )
-                        if not handled_412:
-                            retry_outcome.set_exception(exc)
-                    except BiliRateLimitError as e:
-                        retry_outcome.set_exception(e)
-                        yield emit(
-                            "attempt",
-                            (
-                                f"{e}，延迟 {rate_limit_delay_ms}ms 后继续"
-                                if rate_limit_delay_ms > 0
-                                else str(e)
-                            ),
-                            BuyStreamUpdate(
-                                attempt_current=attempt,
-                                attempt_total=effective_retry_limit,
-                            ),
-                        )
-                        if rate_limit_delay_ms > 0:
-                            time.sleep(rate_limit_delay_ms / 1000)
-                        continue  # 不需要sleep
-                    except RequestException as e:
-                        retry_outcome.set_exception(e)
-                        for message in handle_proxy_failure(
-                            f"创建订单请求异常({e.__class__.__name__})",
-                            attempt=attempt,
+                        except Exception as e:
+                            logger.exception(e)
+                            retry_outcome.set_exception(e)
+                            yield emit(
+                                "attempt",
+                                str(e),
+                                BuyStreamUpdate(
+                                    attempt_current=attempt,
+                                    attempt_total=effective_retry_limit,
+                                ),
+                            )
+                        finally:
+                            attempt += 1
+
+                        if (
+                            result is not None
+                            or token_expired
+                            or terminal_result is not None
                         ):
-                            yield message
-                        yield emit(
-                            "attempt",
-                            str(e),
-                            BuyStreamUpdate(
-                                attempt_current=attempt,
-                                attempt_total=effective_retry_limit,
-                            ),
-                        )
-                    except Exception as e:
-                        logger.exception(e)
-                        retry_outcome.set_exception(e)
-                        yield emit(
-                            "attempt",
-                            str(e),
-                            BuyStreamUpdate(
-                                attempt_current=attempt,
-                                attempt_total=effective_retry_limit,
-                            ),
-                        )
-                    finally:
-                        attempt += 1
+                            break
+                        # 按随机 create 次数主动复检项目详情（纯拉取，落在 sleep 窗口，不与 create 并发）
+                        if refresh_count_enabled and refresh_target is not None:
+                            refresh_counter += 1
+                            if refresh_counter >= refresh_target:
+                                try:
+                                    refresh_hot_and_warm()
+                                except Exception as exc:
+                                    logger.warning(
+                                        f"循环内项目详情复检失败（忽略）：{exc}"
+                                    )
+                                _reset_refresh_counter()
+                        if should_sleep_before_next_attempt:
+                            time.sleep(request_interval / 1000)
 
                     if (
                         result is not None
                         or token_expired
                         or terminal_result is not None
+                        or not isRunning
                     ):
                         break
-                    # 按随机 create 次数主动复检项目详情（纯拉取，落在 sleep 窗口，不与 create 并发）
-                    if refresh_count_enabled and refresh_target is not None:
-                        refresh_counter += 1
-                        if refresh_counter >= refresh_target:
-                            try:
-                                refresh_hot_and_warm()
-                            except Exception as exc:
-                                logger.warning(f"循环内项目详情复检失败（忽略）：{exc}")
-                            _reset_refresh_counter()
-                    if should_sleep_before_next_attempt:
-                        time.sleep(request_interval / 1000)
 
-                if (
-                    result is not None
-                    or token_expired
-                    or terminal_result is not None
-                    or not isRunning
-                ):
-                    break
-
-            else:
-                if config.show_random_message:
-                    yield emit("status", f"群友说👴： {get_random_fail_message()}")
-                yield emit(
-                    "status",
-                    None,
-                    BuyStreamUpdate(
-                        attempt_total=effective_retry_limit,
-                    ),
-                )
-                continue
-            if result is None:
-                if terminal_result is not None:
-                    errno, terminal_ret, terminal_rule = terminal_result
-                    order_id = _extract_order_id(terminal_ret)
-                    if terminal_rule.expose_payment_url and order_id is not None:
-                        payment_result, payment_error = (
-                            build_payment_result_with_fallback(_request, order_id)
-                        )
-                        if payment_error is not None:
-                            yield emit(
-                                "status",
-                                "订单已创建，但未获取到支付二维码；该订单可能无需付款，"
-                                f"将继续返回订单详情页: {payment_error}",
-                                BuyStreamUpdate(
-                                    order_id=payment_result["order_id"],
-                                    order_detail_url=payment_result["order_detail_url"],
-                                    payment_qr_url=payment_result["payment_qr_url"],
-                                    status=terminal_rule.status,
-                                ),
+                else:
+                    if config.show_random_message:
+                        yield emit("status", f"群友说👴： {get_random_fail_message()}")
+                    yield emit(
+                        "status",
+                        None,
+                        BuyStreamUpdate(
+                            attempt_total=effective_retry_limit,
+                        ),
+                    )
+                    continue
+                if result is None:
+                    if terminal_result is not None:
+                        errno, terminal_ret, terminal_rule = terminal_result
+                        order_id = _extract_order_id(terminal_ret)
+                        if terminal_rule.expose_payment_url and order_id is not None:
+                            payment_result, payment_error = (
+                                build_payment_result_with_fallback(_request, order_id)
                             )
-                        for payment_event in emit_payment_details(
-                            payment_result,
-                            status=terminal_rule.status,
-                        ):
-                            yield payment_event
-                        if config.auto_open_payment_url:
-                            try:
-                                webbrowser.open(payment_result["order_detail_url"])
+                            if payment_error is not None:
                                 yield emit(
                                     "status",
-                                    "已自动打开现有订单链接",
+                                    "订单已创建，但未获取到支付二维码；该订单可能无需付款，"
+                                    f"将继续返回订单详情页: {payment_error}",
                                     BuyStreamUpdate(
-                                        order_id=payment_result.get("order_id"),
-                                        order_detail_url=payment_result.get(
+                                        order_id=payment_result["order_id"],
+                                        order_detail_url=payment_result[
                                             "order_detail_url"
-                                        ),
-                                        payment_code_url=payment_result.get(
-                                            "payment_code_url"
-                                        ),
-                                        payment_qr_url=payment_result.get(
-                                            "payment_qr_url"
-                                        ),
+                                        ],
+                                        payment_qr_url=payment_result["payment_qr_url"],
                                         status=terminal_rule.status,
                                     ),
                                 )
-                            except Exception as exc:
-                                yield emit("status", f"自动打开订单链接失败: {exc}")
-                    break
-                reason = _format_retry_reason(retry_outcome)
-                yield emit(
-                    "status",
-                    f"本轮创建订单未成功，{reason}",
-                )
-                yield emit_reprepare(reason)
-                continue
-            # win了
-            request_result, errno = result
-            if errno == 0:
-                notifierManager = NotifierManager.create_from_config(
-                    config=config.notifier_config,
-                    title="抢票成功",
-                    content=f"bilibili会员购，请尽快前往订单中心付款: {detail}",
-                )
-
-                notifierManager.start_all()
-
-                yield emit(
-                    "stage",
-                    "抢票成功，弹出付款二维码",
-                    BuyStreamUpdate(
-                        stage="抢票成功",
-                        status="succeeded",
-                    ),
-                )
-                order_id = request_result["data"]["orderId"]  # type: ignore
-                payment_result, payment_error = build_payment_result_with_fallback(
-                    _request, order_id
-                )
-                if payment_error is not None:
+                            for payment_event in emit_payment_details(
+                                payment_result,
+                                status=terminal_rule.status,
+                            ):
+                                yield payment_event
+                            if config.auto_open_payment_url:
+                                try:
+                                    webbrowser.open(payment_result["order_detail_url"])
+                                    yield emit(
+                                        "status",
+                                        "已自动打开现有订单链接",
+                                        BuyStreamUpdate(
+                                            order_id=payment_result.get("order_id"),
+                                            order_detail_url=payment_result.get(
+                                                "order_detail_url"
+                                            ),
+                                            payment_code_url=payment_result.get(
+                                                "payment_code_url"
+                                            ),
+                                            payment_qr_url=payment_result.get(
+                                                "payment_qr_url"
+                                            ),
+                                            status=terminal_rule.status,
+                                        ),
+                                    )
+                                except Exception as exc:
+                                    yield emit("status", f"自动打开订单链接失败: {exc}")
+                        break
+                    reason = _format_retry_reason(retry_outcome)
                     yield emit(
                         "status",
-                        "订单已创建，但未获取到支付二维码；该订单可能无需付款，"
-                        f"将继续返回订单详情页: {payment_error}",
+                        f"本轮创建订单未成功，{reason}",
+                    )
+                    yield emit_reprepare(reason)
+                    continue
+                # win了
+                request_result, errno = result
+                if errno == 0:
+                    order_id = request_result["data"]["orderId"]  # type: ignore
+                    instant_payment = build_order_detail_payment_result(order_id)
+                    total_ms = (time.perf_counter() - grab_start_perf) * 1000.0
+                    yield emit(
+                        "stage",
+                        f"抢票成功，订单已显示（总耗时 {total_ms:.1f}ms | "
+                        f"prepare {prepare_ms:.1f}ms + createV2 {create_ms:.1f}ms）",
                         BuyStreamUpdate(
-                            order_id=payment_result["order_id"],
-                            order_detail_url=payment_result["order_detail_url"],
-                            payment_qr_url=payment_result["payment_qr_url"],
+                            stage="抢票成功",
                             status="succeeded",
+                            order_id=instant_payment["order_id"],
+                            order_detail_url=instant_payment["order_detail_url"],
+                            payment_qr_url=instant_payment["payment_qr_url"],
                         ),
                     )
-                for payment_event in emit_payment_details(
-                    payment_result,
-                    status="succeeded",
-                ):
-                    yield payment_event
-                if config.auto_open_payment_url:
-                    try:
-                        webbrowser.open(payment_result["order_detail_url"])
+                    # 立即输出订单号与订单详情页链接（0ms 额外网络等待）
+                    yield from emit_payment_details(
+                        instant_payment,
+                        status="succeeded",
+                    )
+                    if config.auto_open_payment_url:
+                        try:
+                            webbrowser.open(instant_payment["order_detail_url"])
+                            yield emit(
+                                "status",
+                                "已自动打开支付链接",
+                                BuyStreamUpdate(
+                                    order_id=instant_payment.get("order_id"),
+                                    order_detail_url=instant_payment.get(
+                                        "order_detail_url"
+                                    ),
+                                    payment_qr_url=instant_payment.get(
+                                        "payment_qr_url"
+                                    ),
+                                    status="succeeded",
+                                ),
+                            )
+                        except Exception as exc:
+                            yield emit("status", f"自动打开支付链接失败: {exc}")
+
+                    notifierManager = NotifierManager.create_from_config(
+                        config=config.notifier_config,
+                        title="抢票成功",
+                        content=f"bilibili会员购，请尽快前往订单中心付款: {detail}",
+                    )
+                    notifierManager.start_all()
+
+                    payment_result, payment_error = build_payment_result_with_fallback(
+                        _request, order_id
+                    )
+                    if payment_error is not None:
                         yield emit(
                             "status",
-                            "已自动打开支付链接",
+                            "订单已创建，但未获取到支付二维码；该订单可能无需付款，"
+                            f"将继续返回订单详情页: {payment_error}",
+                            BuyStreamUpdate(
+                                order_id=payment_result["order_id"],
+                                order_detail_url=payment_result["order_detail_url"],
+                                payment_qr_url=payment_result["payment_qr_url"],
+                                status="succeeded",
+                            ),
+                        )
+                    elif payment_result.get("payment_code_url"):
+                        yield emit(
+                            "payment_qr",
+                            f"PAYMENT_CODE_URL={payment_result['payment_code_url']}",
                             BuyStreamUpdate(
                                 order_id=payment_result.get("order_id"),
                                 order_detail_url=payment_result.get("order_detail_url"),
@@ -979,70 +1023,73 @@ def buy_stream(config: BuyConfig):
                                 status="succeeded",
                             ),
                         )
-                    except Exception as exc:
-                        yield emit("status", f"自动打开支付链接失败: {exc}")
-                if config.show_qrcode and payment_result.get("payment_code_url"):
-                    qr_gen = qrcode.QRCode()
-                    qr_gen.add_data(payment_result["payment_code_url"])
-                    qr_gen.make(fit=True)
-                    qr_gen_image = qr_gen.make_image()
-                    qr_gen_image.show()  # type: ignore
-                # 让 Server酱/Bark/PushPlus 等渠道的 daemon 线程有时间持续重发。
-                notifierManager.join_all(timeout=15)
-                # 关键：退出前做一次同步阻塞发送（带 timeout+重试），确认送达再退出。
-                # 不依赖 daemon 线程——UI 模式 os._exit(0) 会硬杀 daemon 线程，导致丢失。
-                # 本调用发生在生成器 yield 完成、buy_cmd 退出（含 os._exit）之前。
-                notify_retries, notify_backoff = _resolve_notify_retry_params(
-                    config.notifier_config
+                    if config.show_qrcode and payment_result.get("payment_code_url"):
+                        qr_gen = qrcode.QRCode()
+                        qr_gen.add_data(payment_result["payment_code_url"])
+                        qr_gen.make(fit=True)
+                        qr_gen_image = qr_gen.make_image()
+                        qr_gen_image.show()  # type: ignore
+                    # 让 Server酱/Bark/PushPlus 等渠道的 daemon 线程有时间持续重发。
+                    notifierManager.join_all(timeout=15)
+                    # 关键：退出前做一次同步阻塞发送（带 timeout+重试），确认送达再退出。
+                    # 不依赖 daemon 线程——UI 模式 os._exit(0) 会硬杀 daemon 线程，导致丢失。
+                    # 本调用发生在生成器 yield 完成、buy_cmd 退出（含 os._exit）之前。
+                    notify_retries, notify_backoff = _resolve_notify_retry_params(
+                        config.notifier_config
+                    )
+                    results = notifierManager.send_all_sync(
+                        title="抢票成功",
+                        content=f"bilibili会员购，请尽快前往订单中心付款: {detail}",
+                        retries=notify_retries,
+                        backoff=notify_backoff,
+                    )
+                    if results and not any(results.values()):
+                        logger.error(
+                            "所有通知渠道同步发送均失败，请检查推送配置或网络。"
+                        )
+                    break
+            except (HTTPError, RequestException) as e:
+                logger.exception(e)
+                yield emit("error", f"请求错误: {e}")
+                for message in handle_proxy_failure(
+                    f"订单准备请求异常({e.__class__.__name__})"
+                ):
+                    yield message
+            except JSONDecodeError:
+                yield from handle_non_json_response(
+                    "准备订单接口",
+                    request_result_normal,
+                    attempt=0,
                 )
-                results = notifierManager.send_all_sync(
-                    title="抢票成功",
-                    content=f"bilibili会员购，请尽快前往订单中心付款: {detail}",
-                    retries=notify_retries,
-                    backoff=notify_backoff,
+            except BiliRateLimitError as e:
+                logger.warning(str(e))
+                yield emit(
+                    "error",
+                    (
+                        f"{e}，延迟 {rate_limit_delay_ms}ms 后重试准备订单"
+                        if rate_limit_delay_ms > 0
+                        else str(e)
+                    ),
                 )
-                if results and not any(results.values()):
-                    logger.error("所有通知渠道同步发送均失败，请检查推送配置或网络。")
-                break
-        except (HTTPError, RequestException) as e:
-            logger.exception(e)
-            yield emit("error", f"请求错误: {e}")
-            for message in handle_proxy_failure(
-                f"订单准备请求异常({e.__class__.__name__})"
-            ):
-                yield message
-        except JSONDecodeError:
-            yield from handle_non_json_response(
-                "准备订单接口",
-                request_result_normal,
-                attempt=0,
-            )
-        except BiliRateLimitError as e:
-            logger.warning(str(e))
-            yield emit(
-                "error",
-                (
-                    f"{e}，延迟 {rate_limit_delay_ms}ms 后重试准备订单"
-                    if rate_limit_delay_ms > 0
-                    else str(e)
-                ),
-            )
-            if rate_limit_delay_ms > 0:
-                time.sleep(rate_limit_delay_ms / 1000)
-            yield emit_reprepare("订单准备阶段触发 HTTP 429")
-        except BiliConnectionError as e:
-            logger.warning(str(e))
-            yield emit(
-                "error",
-                str(e),
-            )
-        except Exception as e:
-            logger.exception(e)
-            yield emit(
-                "error",
-                f"程序异常: {repr(e)}",
-                BuyStreamUpdate(status="failed"),
-            )
+                if rate_limit_delay_ms > 0:
+                    time.sleep(rate_limit_delay_ms / 1000)
+                yield emit_reprepare("订单准备阶段触发 HTTP 429")
+            except BiliConnectionError as e:
+                logger.warning(str(e))
+                yield emit(
+                    "error",
+                    str(e),
+                )
+            except Exception as e:
+                logger.exception(e)
+                yield emit(
+                    "error",
+                    f"程序异常: {repr(e)}",
+                    BuyStreamUpdate(status="failed"),
+                )
+    finally:
+        if gc_was_enabled and not gc.isenabled():
+            gc.enable()
 
 
 def buy_new_terminal(

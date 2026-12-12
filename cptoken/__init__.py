@@ -40,42 +40,37 @@ def generate_ctoken(
     if timer == -1:
         timer = random.randint(1, 10)
 
-    def _b1(x: int) -> bytes:
-        try:
-            return int(x).to_bytes(1, "big")
-        except OverflowError:
-            return b"\xff"
+    buf = bytearray(32)
+    buf[0] = m1 if 0 <= m1 <= 255 else 255
+    buf[2] = touchend if 0 <= touchend <= 255 else 255
+    buf[4] = m2 if 0 <= m2 <= 255 else 255
+    buf[6] = visibilitychange if 0 <= visibilitychange <= 255 else 255
+    buf[8] = m3 if 0 <= m3 <= 255 else 255
+    buf[10] = m4 if 0 <= m4 <= 255 else 255
+    buf[12] = beforeunload if 0 <= beforeunload <= 255 else 255
+    buf[14] = m5 if 0 <= m5 <= 255 else 255
 
-    tb = (
-        _b1(m1)
-        + b"\x00"
-        + _b1(touchend)
-        + b"\x00"
-        + _b1(m2)
-        + b"\x00"
-        + _b1(visibilitychange)
-        + b"\x00"
-        + _b1(m3)
-        + b"\x00"
-        + _b1(m4)
-        + b"\x00"
-        + _b1(beforeunload)
-        + b"\x00"
-        + _b1(m5)
-        + b"\x00"
-    )
-    try:
-        tt = int(timer).to_bytes(2, "big")
-        tb += _b1(tt[0]) + b"\x00" + _b1(tt[1]) + b"\x00"
-    except OverflowError:
-        tb += b"\xff\x00\xff\x00"
-    try:
-        tc = int(float(timediff)).to_bytes(2, "big")
-        tb += _b1(tc[0]) + b"\x00" + _b1(tc[1]) + b"\x00"
-    except OverflowError:
-        tb += b"\xff\x00\xff\x00"
-    tb += _b1(m6) + b"\x00" + _b1(m7) + b"\x00" + _b1(m8) + b"\x00" + _b1(m9) + b"\x00"
-    return base64.b64encode(tb).decode("utf-8")
+    timer_int = int(timer)
+    if 0 <= timer_int <= 65535:
+        buf[16] = (timer_int >> 8) & 0xFF
+        buf[18] = timer_int & 0xFF
+    else:
+        buf[16] = 255
+        buf[18] = 255
+
+    timediff_int = int(float(timediff))
+    if 0 <= timediff_int <= 65535:
+        buf[20] = (timediff_int >> 8) & 0xFF
+        buf[22] = timediff_int & 0xFF
+    else:
+        buf[20] = 255
+        buf[22] = 255
+
+    buf[24] = m6 if 0 <= m6 <= 255 else 255
+    buf[26] = m7 if 0 <= m7 <= 255 else 255
+    buf[28] = m8 if 0 <= m8 <= 255 else 255
+    buf[30] = m9 if 0 <= m9 <= 255 else 255
+    return base64.b64encode(buf).decode("ascii")
 
 
 @dataclass(slots=True)
@@ -327,7 +322,10 @@ def init_ctoken_state(
         ticket_collection_t=ticket_collection_t,
         created_at_ms=ticket_collection_t or int(time.time() * 1000),
     )
-    logger.info(state.snapshot().to_dict())
+    if hasattr(logger, "opt"):
+        logger.opt(lazy=True).debug(
+            "ctoken state initialized: {}", lambda: state.snapshot().to_dict()
+        )
     return state
 
 

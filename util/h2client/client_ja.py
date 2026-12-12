@@ -8,6 +8,8 @@ import ipaddress
 import os
 import re
 import socket
+import threading
+import time
 import struct
 import sys
 from dataclasses import dataclass
@@ -1106,6 +1108,31 @@ def complete_tls13_handshake(
     )
 
 
+_DNS_CACHE_TTL_SECONDS = 60.0
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: dict[tuple[str, int, int], tuple[float, list]] = {}
+
+
+def _set_tcp_nodelay(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def _resolve_addrinfo_cached(host: str, port: int, af_family: int) -> list:
+    key = (host, port, af_family)
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        entry = _DNS_CACHE.get(key)
+        if entry is not None and entry[0] > now:
+            return entry[1]
+    infos = socket.getaddrinfo(host, port, af_family, socket.SOCK_STREAM)
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE[key] = (now + _DNS_CACHE_TTL_SECONDS, infos)
+    return infos
+
+
 def connect_tcp(
     *,
     host: str,
@@ -1128,7 +1155,7 @@ def connect_tcp(
         "ipv4": socket.AF_INET,
         "ipv6": socket.AF_INET6,
     }
-    infos = socket.getaddrinfo(host, port, family_map[family], socket.SOCK_STREAM)
+    infos = _resolve_addrinfo_cached(host, port, family_map[family])
     last_error: OSError | None = None
     for af, socktype, proto, _, sockaddr in infos:
         sock = socket.socket(af, socktype, proto)
@@ -1140,6 +1167,7 @@ def connect_tcp(
                 else:
                     sock.bind((source_ip, 0))
             sock.connect(sockaddr)
+            _set_tcp_nodelay(sock)
             return sock
         except OSError as exc:
             last_error = exc
@@ -1179,6 +1207,7 @@ def connect_tcp_via_proxy(
         )
         try:
             sock.connect((host, port))
+            _set_tcp_nodelay(sock)
             return sock
         except OSError:
             sock.close()
@@ -1191,6 +1220,7 @@ def connect_tcp_via_proxy(
 
     sock = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout)
     sock.settimeout(timeout)
+    _set_tcp_nodelay(sock)
     authority = f"{host}:{port}"
     lines = [
         f"CONNECT {authority} HTTP/1.1",

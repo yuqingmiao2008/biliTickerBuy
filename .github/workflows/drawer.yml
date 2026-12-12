@@ -198,7 +198,7 @@ jobs:
             mv "${SRC_ASSET}" "${TMP_ASSET}"
           fi
 
-          ASSET_NAME="${RELEASE_ZIP_NAME}_${PLATFORM_KEY}_${DRAFT_TAG}.${ASSET_EXT}"
+          ASSET_NAME="${RELEASE_ZIP_NAME:-biliTickerBuy}_${PLATFORM_KEY}_${DRAFT_TAG}.${ASSET_EXT}"
 
           echo "Draft tag: ${DRAFT_TAG}"
           echo "Asset name: ${ASSET_NAME}"
@@ -240,7 +240,7 @@ jobs:
           RELEASE_ZIP_NAME: ${{ secrets.ReleaseZipName }}
           PLATFORM_KEY: ${{ matrix.config.os.filename }}
         run: |
-          EXTRA_ASSET_NAME="${RELEASE_ZIP_NAME}_${PLATFORM_KEY}_${DRAFT_TAG}_cli.zip"
+          EXTRA_ASSET_NAME="${RELEASE_ZIP_NAME:-biliTickerBuy}_${PLATFORM_KEY}_${DRAFT_TAG}_cli.zip"
           mv tmp-macos-cli.zip "$EXTRA_ASSET_NAME"
           echo "$EXTRA_ASSET_NAME" > extra-macos-asset-name.txt
           export EXTRA_ASSET_NAME

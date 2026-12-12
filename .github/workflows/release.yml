@@ -1,0 +1,132 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v2.16.0-turbo)"
+        required: true
+        default: "v2.16.0-turbo"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.config.filename }})
+    runs-on: ${{ matrix.config.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - os: windows-latest
+            filename: windows_amd64
+          - os: ubuntu-22.04
+            filename: linux_amd64
+          - os: macos-14
+            filename: macos_arm64
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install "pyinstaller~=6.20.0"
+          pip install -r requirements.txt
+
+      - name: Run latency optimization tests
+        shell: bash
+        run: |
+          pip install pytest
+          pytest tests/test_latency_optimizations.py -v
+
+      - name: Build with PyInstaller
+        shell: bash
+        run: |
+          pyinstaller main.spec
+
+      - name: Package release archive (Windows)
+        if: matrix.config.filename == 'windows_amd64'
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $releaseDir = "./release/biliTickerBuy"
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          Copy-Item "dist/biliTickerBuy.exe" "$releaseDir/biliTickerBuy.exe"
+          if (Test-Path "assets/updater/update.bat") {
+            Copy-Item "assets/updater/update.bat" "$releaseDir/update.bat"
+          }
+          if (Test-Path "assets/updater/.env.install") {
+            Copy-Item "assets/updater/.env.install" "$releaseDir/.env.install"
+          }
+          $zipName = "biliTickerBuy_windows_amd64_${env:TAG_NAME}.zip"
+          Compress-Archive -Path "$releaseDir/*" -DestinationPath "./$zipName" -Force
+
+      - name: Package release archive (Linux)
+        if: matrix.config.filename == 'linux_amd64'
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          chmod +x dist/biliTickerBuy
+          cd dist
+          zip -r "../biliTickerBuy_linux_amd64_${TAG_NAME}.zip" biliTickerBuy
+
+      - name: Package release archive (macOS)
+        if: matrix.config.filename == 'macos_arm64'
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd dist
+          zip -r "../biliTickerBuy_macos_arm64_${TAG_NAME}_cli.zip" biliTickerBuy
+          zip -r "../biliTickerBuy_macos_arm64_${TAG_NAME}_app.zip" biliTickerBuy.app
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.config.filename }}
+          path: biliTickerBuy_*.zip
+          if-no-files-found: error
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/*.zip --clobber
+            gh release edit "$TAG_NAME" --draft=false
+          else
+            gh release create "$TAG_NAME" release-assets/*.zip \
+              --title "biliTickerBuy ${TAG_NAME} (极速低延迟优化版)" \
+              --notes "极速抢票低延迟深度优化版：纯中国大陆 NTP 授时、亚毫秒高精度倒计时与临门保活、TCP_NODELAY + DNS 缓存、HTTP/2 持久线程池与并行预热、零磁盘 I/O Cookie 缓存、GC 冻结以及订单秒显。"
+          fi

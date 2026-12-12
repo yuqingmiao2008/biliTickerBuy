@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import datetime
 import math
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -15,6 +18,7 @@ from app_cmd.config.NotifierConfig import NotifierConfig
 from util.Constant import (
     BASE_URL,
     BEIJING_TZ,
+    FINAL_PREWARM_AT_SECONDS,
     WARMUP_AT_SECONDS,
 )
 from util.notifer.Notifier import NotifierManager
@@ -137,10 +141,33 @@ def _wait_for_page_gate(
         time.sleep(min(poll_interval_seconds, remaining))
 
 
+@contextlib.contextmanager
+def _high_resolution_timer():
+    """Request 1ms OS timer granularity on Windows during the final countdown."""
+    if sys.platform != "win32":
+        yield
+        return
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+    except Exception:
+        winmm = None
+    try:
+        yield
+    finally:
+        if winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+
 def wait_until_start(
     time_start: str,
     warmup=None,
     *,
+    final_warmup=None,
     page_status_check: Callable[[], Any] | None = None,
     page_check_before_seconds: float = 0,
     page_timeout_seconds: float = 60,
@@ -213,82 +240,104 @@ def wait_until_start(
     end_time = time.perf_counter() + time_difference
     next_report_at = float("inf")
     warmed = False
+    final_warmed = False
     page_ready = False
     page_next_check_at = 0.0
     last_countdown_seconds: int | None = None
-    while True:
-        remaining = end_time - time.perf_counter()
-        if remaining <= 0:
-            if page_status_check is not None:
+    with _high_resolution_timer():
+        while True:
+            remaining = end_time - time.perf_counter()
+            if remaining <= 0:
+                if page_status_check is not None:
+                    try:
+                        page_ready, page_message = _page_gate_result_fields(
+                            page_status_check()
+                        )
+                    except Exception as exc:
+                        page_ready, page_message = (
+                            False,
+                            f"购票页校验请求失败，继续等待：{exc}",
+                        )
+                    yield {"message": page_message}
+                    if not page_ready:
+                        yield {
+                            "message": "抢票时间已到，仍未检测到「立即购票」，继续刷新购票页。"
+                        }
+                        yield from _wait_for_page_gate(
+                            page_status_check,
+                            timeout_seconds=page_timeout_seconds,
+                            poll_interval_seconds=page_poll_interval_seconds,
+                        )
+                return
+            countdown_seconds = max(0, math.ceil(remaining))
+            countdown_text = format_countdown(remaining)
+            if countdown_seconds != last_countdown_seconds:
+                last_countdown_seconds = countdown_seconds
+                yield {
+                    "message": None,
+                    "countdown": countdown_text,
+                    "countdown_seconds": countdown_seconds,
+                }
+            if not warmed and warmup is not None and remaining <= WARMUP_AT_SECONDS:
+                warmed = True
+                try:
+                    warm_messages = warmup() or []
+                except Exception as exc:
+                    logger.warning(f"预热/复检失败（忽略）：{exc}")
+                    warm_messages = [f"预热/复检失败（忽略）：{exc}"]
+                for warm_message in warm_messages:
+                    yield {
+                        "message": warm_message,
+                        "countdown": countdown_text,
+                        "countdown_seconds": countdown_seconds,
+                    }
+                continue
+            if (
+                not final_warmed
+                and final_warmup is not None
+                and remaining <= FINAL_PREWARM_AT_SECONDS
+            ):
+                final_warmed = True
+                try:
+                    final_warmup()
+                except Exception as exc:
+                    logger.debug(f"临门连接保活失败（忽略）：{exc}")
+                continue
+            if (
+                page_status_check is not None
+                and not page_ready
+                and remaining <= page_check_before_seconds
+                and time.perf_counter() >= page_next_check_at
+            ):
+                page_next_check_at = time.perf_counter() + page_poll_interval_seconds
                 try:
                     page_ready, page_message = _page_gate_result_fields(
                         page_status_check()
                     )
                 except Exception as exc:
-                    page_ready, page_message = (
-                        False,
-                        f"购票页校验请求失败，继续等待：{exc}",
-                    )
-                yield {"message": page_message}
-                if not page_ready:
+                    page_message = f"购票页校验请求失败，继续等待：{exc}"
+                yield {
+                    "message": page_message,
+                    "countdown": countdown_text,
+                    "countdown_seconds": countdown_seconds,
+                }
+                continue
+            if countdown_seconds <= next_report_at:
+                if countdown_seconds > 10:
                     yield {
-                        "message": "抢票时间已到，仍未检测到「立即购票」，继续刷新购票页。"
+                        "message": f"距离开始抢票还有: {countdown_text}",
+                        "countdown": countdown_text,
+                        "countdown_seconds": countdown_seconds,
                     }
-                    yield from _wait_for_page_gate(
-                        page_status_check,
-                        timeout_seconds=page_timeout_seconds,
-                        poll_interval_seconds=page_poll_interval_seconds,
-                    )
-            return
-        countdown_seconds = max(0, math.ceil(remaining))
-        countdown_text = format_countdown(remaining)
-        if countdown_seconds != last_countdown_seconds:
-            last_countdown_seconds = countdown_seconds
-            yield {
-                "message": None,
-                "countdown": countdown_text,
-                "countdown_seconds": countdown_seconds,
-            }
-        if not warmed and warmup is not None and remaining <= WARMUP_AT_SECONDS:
-            warmed = True
-            try:
-                warm_messages = warmup() or []
-            except Exception as exc:
-                logger.warning(f"预热/复检失败（忽略）：{exc}")
-                warm_messages = [f"预热/复检失败（忽略）：{exc}"]
-            for warm_message in warm_messages:
-                yield {
-                    "message": warm_message,
-                    "countdown": countdown_text,
-                    "countdown_seconds": countdown_seconds,
-                }
-            continue
-        if (
-            page_status_check is not None
-            and not page_ready
-            and remaining <= page_check_before_seconds
-            and time.perf_counter() >= page_next_check_at
-        ):
-            page_next_check_at = time.perf_counter() + page_poll_interval_seconds
-            try:
-                page_ready, page_message = _page_gate_result_fields(page_status_check())
-            except Exception as exc:
-                page_message = f"购票页校验请求失败，继续等待：{exc}"
-            yield {
-                "message": page_message,
-                "countdown": countdown_text,
-                "countdown_seconds": countdown_seconds,
-            }
-            continue
-        if countdown_seconds <= next_report_at:
-            if countdown_seconds > 10:
-                yield {
-                    "message": f"距离开始抢票还有: {countdown_text}",
-                    "countdown": countdown_text,
-                    "countdown_seconds": countdown_seconds,
-                }
-            next_report_at = next_countdown_report_at(countdown_seconds)
-        time.sleep(min(0.5, remaining))
+                next_report_at = next_countdown_report_at(countdown_seconds)
+            if remaining > 0.05:
+                time.sleep(min(0.5, remaining - 0.03))
+            elif remaining > 0.005:
+                time.sleep(0.001)
+            else:
+                # Sub-millisecond spin for the final 5ms to eliminate OS wake-up jitter.
+                while time.perf_counter() < end_time:
+                    pass
 
 
 def build_token_payload(tickets_info: dict) -> dict:
@@ -481,30 +530,43 @@ def format_status_result(prefix: str, ret: dict) -> str:
     return f"{prefix}: [{err}] {ret}"
 
 
+def build_base_create_payload(tickets_info: dict) -> dict:
+    payload = dict(tickets_info)
+    payload["again"] = 1
+    payload["newRisk"] = True
+    payload["requestSource"] = "neul-next"
+    payload["orderCreateUrl"] = "https://show.bilibili.com/api/ticket/order/createV2"
+    payload.pop("detail", None)
+    payload.pop("sale_start", None)
+    payload.pop("username", None)
+    payload.pop("_prepare_buyer_info", None)
+    return payload
+
+
 def prepare_create_request(
     tickets_info: dict,
     order_token: str,
     is_hot_project: bool,
     request_result: dict | None,
     ticket_state: CTokenRuntimeState,
+    *,
+    base_payload: dict | None = None,
+    create_url_base: str | None = None,
 ) -> tuple[str, dict]:
-    payload = dict(tickets_info)
-    payload["again"] = 1
+    payload = (
+        dict(base_payload)
+        if base_payload is not None
+        else build_base_create_payload(tickets_info)
+    )
     payload["token"] = order_token
     now_ms = time_service.current_time_ms()
     payload["timestamp"] = now_ms
-    payload["newRisk"] = True
-    payload["requestSource"] = "neul-next"
-    payload.pop("detail", None)
-    payload.pop("sale_start", None)
-    payload.pop("username", None)
-    payload.pop("_prepare_buyer_info", None)
     url = (
-        f"{BASE_URL}/api/ticket/order/createV2?project_id={tickets_info['project_id']}"
+        create_url_base
+        if create_url_base is not None
+        else f"{BASE_URL}/api/ticket/order/createV2?project_id={tickets_info['project_id']}"
     )
 
-    # if not is_hot_project:
-    #     return url, payload
     create_state = sim_ctoken_state(
         before_state=ticket_state,
         now_ms=now_ms,
@@ -513,6 +575,5 @@ def prepare_create_request(
     prepare_data = request_result.get("data", {}) if request_result else {}
     ptoken = normalize_prepare_ptoken(prepare_data.get("ptoken"))
     payload["ptoken"] = ptoken
-    payload["orderCreateUrl"] = "https://show.bilibili.com/api/ticket/order/createV2"
     url += "&ptoken=" + ptoken
     return url, payload
