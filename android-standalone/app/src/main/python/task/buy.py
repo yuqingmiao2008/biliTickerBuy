@@ -1,3 +1,4 @@
+import gc
 import json
 import os
 import random
@@ -332,7 +333,7 @@ def buy_stream(config: BuyConfig):
         return BuyStreamEvent(
             kind=kind,
             message=message,
-            state=copy.deepcopy(state),
+            state=state.clone(),
             data=update.to_dict() if update is not None else {},
         )
 
@@ -680,42 +681,52 @@ def buy_stream(config: BuyConfig):
                 ),
             ),
         )
-    while isRunning:
+    project_id = tickets_info["project_id"]
+    prepare_url = f"{base_url}/api/ticket/order/prepare?project_id={project_id}"
+    detail_href_length = len(
+        f"https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id={project_id}"
+    )
+    user_agent_length = len(_request.get_user_agent())
+    touchend_cfg = getattr(config, "touchend", 0) or 0
+    visibilitychange_cfg = getattr(config, "visibilitychange", 0) or 0
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+      while isRunning:
         try:
+            grab_start_perf = time.perf_counter()
             request_result: dict | None = None
             ticket_collection_t = time_service.current_time_ms()
             ticket_state = init_ctoken_state(
                 browser_window_state=browser_window_state,
-                href_length=len(
-                    f"https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id={tickets_info['project_id']}"
-                ),
-                user_agent_length=len(_request.get_user_agent()),
+                href_length=detail_href_length,
+                user_agent_length=user_agent_length,
                 ticket_collection_t=ticket_collection_t,
-                touchend=getattr(config, "touchend", 0) or 0,
-                visibilitychange=getattr(config, "visibilitychange", 0) or 0,
+                touchend=touchend_cfg,
+                visibilitychange=visibilitychange_cfg,
             )
-            # if is_hot_project:
-            # hot
-            yield emit("stage", "开始准备订单", BuyStreamUpdate(stage="订单准备"))
             prepare_ctoken_state = ticket_state.snapshot(now_ms=ticket_collection_t)
             token_payload["token"] = prepare_ctoken_state.generate_prepare_ctoken()
+            t_prepare_start = time.perf_counter()
             request_result_normal = _request.post(
-                url=f"{base_url}/api/ticket/order/prepare?project_id={tickets_info['project_id']}",
+                url=prepare_url,
                 data=token_payload,
                 isJson=True,
             )
+            prepare_ms = (time.perf_counter() - t_prepare_start) * 1000.0
 
             request_result = request_result_normal.json()
             proxy_backoff.reset()
-            yield emit(
-                "status",
-                _format_status_result(
-                    "订单准备结果",
-                    request_result,  # type: ignore
-                ),
-            )
             order_token = _extract_prepare_token(request_result)
             if not order_token:
+                yield emit(
+                    "status",
+                    _format_status_result(
+                        "订单准备结果",
+                        request_result,  # type: ignore
+                    ),
+                )
                 yield emit_reprepare("订单准备未返回有效 token")
                 continue
             # else:
@@ -745,16 +756,8 @@ def buy_stream(config: BuyConfig):
             #             time.sleep(request_interval / 1000)
             #             continue
 
-            yield emit(
-                "stage",
-                "开始创建订单",
-                BuyStreamUpdate(
-                    stage="创建订单",
-                    attempt_current=None,
-                    attempt_total=effective_retry_limit,
-                ),
-            )
             result = None
+            create_ms = 0.0
             retry_outcome = RetryOutcome()
             token_expired = False
             terminal_result: tuple[int, dict, CreateOrderTerminalRule] | None = None
@@ -778,11 +781,13 @@ def buy_stream(config: BuyConfig):
                     should_sleep_before_next_attempt = False
                     attempt_errno = -1
                     try:
+                        t_create_start = time.perf_counter()
                         create_response = _request.post(
                             url=url,
                             data=payload,
                             isJson=True,
                         )
+                        create_ms = (time.perf_counter() - t_create_start) * 1000.0
                         ret = create_response.json()
                         proxy_backoff.reset()
                         err = int(ret.get("errno", ret.get("code")))
@@ -1010,23 +1015,31 @@ def buy_stream(config: BuyConfig):
             # win了
             request_result, errno = result
             if errno == 0:
+                order_id = request_result["data"]["orderId"]  # type: ignore
+                instant_payment = _build_order_detail_payment_result(order_id)
+                total_ms = (time.perf_counter() - grab_start_perf) * 1000.0
+                yield emit(
+                    "stage",
+                    f"抢票成功，订单已显示（总耗时 {total_ms:.1f}ms | "
+                    f"prepare {prepare_ms:.1f}ms + createV2 {create_ms:.1f}ms）",
+                    BuyStreamUpdate(
+                        stage="抢票成功",
+                        status="succeeded",
+                        order_id=instant_payment["order_id"],
+                        order_detail_url=instant_payment["order_detail_url"],
+                        payment_qr_url=instant_payment["payment_qr_url"],
+                    ),
+                )
+                yield from emit_payment_details(
+                    instant_payment,
+                    status="succeeded",
+                )
                 notifierManager = NotifierManager.create_from_config(
                     config=config.notifier_config,
                     title="抢票成功",
                     content=f"bilibili会员购，请尽快前往订单中心付款: {detail}",
                 )
-
                 notifierManager.start_all()
-
-                yield emit(
-                    "stage",
-                    "抢票成功，弹出付款二维码",
-                    BuyStreamUpdate(
-                        stage="抢票成功",
-                        status="succeeded",
-                    ),
-                )
-                order_id = request_result["data"]["orderId"]  # type: ignore
                 verify_ok, verify_message = _verify_order_ticket(
                     _request, order_id, tickets_info
                 )
@@ -1147,6 +1160,9 @@ def buy_stream(config: BuyConfig):
                 f"程序异常: {repr(e)}",
                 BuyStreamUpdate(status="failed"),
             )
+    finally:
+        if gc_was_enabled and not gc.isenabled():
+            gc.enable()
 
 
 def buy_new_terminal(

@@ -1,16 +1,20 @@
-name: Build BTB Standalone Probe
+name: Build BTB Standalone APK & Release
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name"
+        required: false
+        default: "v2.16.2-apk-turbo"
   push:
     branches:
       - feat/mobile-interval-multiaccount
-    paths:
-      - 'android-standalone/**'
-      - '.github/workflows/android-standalone.yml'
+    tags:
+      - "v*-apk*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -43,7 +47,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build standalone probe APK
+      - name: Build standalone APK
         working-directory: android-standalone
         run: gradle assembleDebug --no-daemon --stacktrace
 
@@ -73,10 +77,35 @@ jobs:
           fi
           sha256sum dist/btb-standalone.apk > dist/btb-standalone.apk.sha256
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: btb-standalone-apk
           path: |
             dist/btb-standalone.apk
             dist/btb-standalone.apk.sha256
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG_NAME="$INPUT_TAG"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
+          else
+            TAG_NAME="v2.16.2-apk-turbo"
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/btb-standalone.apk dist/btb-standalone.apk.sha256 --clobber
+            gh release edit "$TAG_NAME" --draft=false
+          else
+            gh release create "$TAG_NAME" dist/btb-standalone.apk dist/btb-standalone.apk.sha256 \
+              --target "$GITHUB_SHA" \
+              --title "biliTickerBuy Android APK ${TAG_NAME} (极速低延迟版)" \
+              --notes "独立运行的 Android APK（免 Termux）：纯中国大陆 NTP 授时、50ms 自旋亚毫秒触发、TCP_NODELAY + DNS 缓存、HTTP/2 持久线程池与并行预热、零磁盘 IO Cookie 缓存、GC 冻结以及订单秒显。"
+          fi

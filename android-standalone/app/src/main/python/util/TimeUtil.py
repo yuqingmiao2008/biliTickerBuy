@@ -11,9 +11,9 @@ import requests
 
 DEFAULT_NTP_SERVERS = (
     "ntp.aliyun.com",
-    "cn.ntp.org.cn",
     "ntp.tencent.com",
-    "time.cloudflare.com",
+    "ntp.ntsc.ac.cn",
+    "cn.ntp.org.cn",
 )
 
 
@@ -197,7 +197,8 @@ class TimeUtil:
                     source_url=source_url,
                 )
             )
-            time.sleep(0.1)
+            if attempt + 1 < attempts:
+                time.sleep(0.02)
         if not checks:
             return None
         self.last_bili_check = min(checks, key=lambda item: item.delay)

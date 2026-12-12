@@ -262,6 +262,8 @@ class _SourcePoolJA3H2Client(AbstractH2Client):
         self._lock = threading.RLock()
         self._available_sources: list[SourceAddress] = []
         self._pools: dict[tuple[str, int], list[ConnectionSlot]] = {}
+        self._fanout_executor: ThreadPoolExecutor | None = None
+        self._fanout_executor_workers: int = 0
 
         try:
             self._init_healthchecked_pool()
@@ -286,8 +288,13 @@ class _SourcePoolJA3H2Client(AbstractH2Client):
             slots = [slot for pool in self._pools.values() for slot in pool]
             self._pools.clear()
             self._available_sources.clear()
+            executor = self._fanout_executor
+            self._fanout_executor = None
+            self._fanout_executor_workers = 0
         for slot in slots:
             slot.close()
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
         self._fallback_client.close()
 
     def head(self, url: str) -> httpx.Response:
@@ -476,6 +483,52 @@ class _SourcePoolJA3H2Client(AbstractH2Client):
             self._pools[key] = pool
             return pool
 
+    def _get_fanout_executor(self, worker_count: int) -> ThreadPoolExecutor:
+        needed = max(1, worker_count)
+        with self._lock:
+            if (
+                self._fanout_executor is not None
+                and self._fanout_executor_workers >= needed
+            ):
+                return self._fanout_executor
+            old = self._fanout_executor
+            self._fanout_executor = ThreadPoolExecutor(
+                max_workers=needed,
+                thread_name_prefix="btb-h2-fanout",
+            )
+            self._fanout_executor_workers = needed
+        if old is not None:
+            old.shutdown(wait=False, cancel_futures=False)
+        return self._fanout_executor
+
+    def prewarm(self, url: str) -> None:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return
+        host = parsed.hostname
+        port = parsed.port or 443
+        try:
+            pool = list(self._ensure_pool(host, port))
+        except Exception:
+            return
+        if not pool:
+            return
+        executor = self._get_fanout_executor(len(pool))
+
+        def _connect_slot(slot: ConnectionSlot) -> None:
+            try:
+                with slot.lock:
+                    slot.connection.connect()
+            except Exception:
+                pass
+
+        futures = [executor.submit(_connect_slot, slot) for slot in pool]
+        for future in futures:
+            try:
+                future.result(timeout=self._timeout)
+            except Exception:
+                pass
+
     def _discard_slot(
         self,
         host: str,
@@ -651,10 +704,7 @@ class _CreateV2FanoutJA3H2Client(_SourcePoolJA3H2Client):
                 request=request,
             )
 
-        executor = ThreadPoolExecutor(
-            max_workers=len(pool),
-            thread_name_prefix="btb-createv2-fanout",
-        )
+        executor = self._get_fanout_executor(len(pool))
         futures = [
             executor.submit(
                 self._send_fanout_request,
@@ -714,10 +764,10 @@ class _CreateV2FanoutJA3H2Client(_SourcePoolJA3H2Client):
                 return first_412
             raise self._to_httpx_error(method, url, last_exc)
         finally:
-            executor.shutdown(
-                wait=wait_for_futures,
-                cancel_futures=not wait_for_futures,
-            )
+            if not wait_for_futures:
+                for future in futures:
+                    if not future.done():
+                        future.cancel()
 
     def _should_fanout_create_v2(self, url: str) -> bool:
         parsed = urllib.parse.urlsplit(url)
@@ -839,10 +889,7 @@ class ProxyPoolCreateV2FanoutJA3H2Client(_CreateV2FanoutJA3H2Client):
         if not pool:
             raise self._to_httpx_error(method, url, None)
 
-        executor = ThreadPoolExecutor(
-            max_workers=len(pool),
-            thread_name_prefix="btb-proxy-createv2-fanout",
-        )
+        executor = self._get_fanout_executor(len(pool))
         futures = [
             executor.submit(
                 self._send_fanout_request,
@@ -902,7 +949,7 @@ class ProxyPoolCreateV2FanoutJA3H2Client(_CreateV2FanoutJA3H2Client):
                 return first_412
             raise self._to_httpx_error(method, url, last_exc)
         finally:
-            executor.shutdown(
-                wait=wait_for_futures,
-                cancel_futures=not wait_for_futures,
-            )
+            if not wait_for_futures:
+                for future in futures:
+                    if not future.done():
+                        future.cancel()

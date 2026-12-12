@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Generic, TypeVar
 
 
-@dataclass
+@dataclass(slots=True)
 class BuyStreamState:
     stage: str = "初始化"
     countdown: str = "-"
@@ -25,13 +25,39 @@ class BuyStreamState:
     status: str = "running"
     last_message: str = ""
 
+    def clone(self) -> "BuyStreamState":
+        return BuyStreamState(
+            stage=self.stage,
+            countdown=self.countdown,
+            countdown_seconds=self.countdown_seconds,
+            current_proxy=self.current_proxy,
+            proxy_pool=self.proxy_pool,
+            cooldown_remaining=self.cooldown_remaining,
+            attempt_current=self.attempt_current,
+            attempt_total=self.attempt_total,
+            payment_qr_url=self.payment_qr_url,
+            order_id=self.order_id,
+            order_detail_url=self.order_detail_url,
+            payment_code_url=self.payment_code_url,
+            status=self.status,
+            last_message=self.last_message,
+        )
 
-@dataclass
+
+@dataclass(slots=True)
 class BuyStreamEvent:
     kind: str
     message: str | None
     state: BuyStreamState
     data: dict = field(default_factory=dict)
+
+    def clone(self) -> "BuyStreamEvent":
+        return BuyStreamEvent(
+            kind=self.kind,
+            message=self.message,
+            state=self.state.clone(),
+            data=dict(self.data) if self.data else {},
+        )
 
 
 @dataclass(slots=True)
@@ -155,8 +181,9 @@ class LatestValueWorker(Generic[T]):
         return self
 
     def _publish(self, value: T) -> None:
+        cloned = value.clone() if hasattr(value, 'clone') else copy.deepcopy(value)
         with self._lock:
-            self._latest_value = copy.deepcopy(value)
+            self._latest_value = cloned
         while True:
             try:
                 self._queue.put_nowait(value)
@@ -184,7 +211,10 @@ class LatestValueWorker(Generic[T]):
 
     def latest_value(self) -> T | None:
         with self._lock:
-            return copy.deepcopy(self._latest_value)
+            val = self._latest_value
+        if val is None:
+            return None
+        return val.clone() if hasattr(val, 'clone') else copy.deepcopy(val)
 
     def get_value(self, timeout: float | None = None) -> T | None:
         try:

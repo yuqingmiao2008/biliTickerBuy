@@ -21,6 +21,9 @@ import urllib.parse
 import random
 
 
+_LOGIN_REQUIRED_BYTES = "请先登录".encode("utf-8")
+
+
 class BiliRequest:
     def __init__(
         self,
@@ -52,6 +55,10 @@ class BiliRequest:
         self.request_count = 0  # 记录请求次数
         self.proxy_manager.apply_to_session(self.session)
         self._h2_client: AbstractH2Client | None = None
+        self._h2_cookies_synced: bool = False
+        self._h2_last_header_mode: tuple[str, bool] | None = None
+        self._h2_header_cache: dict[tuple[str, bool], dict[str, str]] = {}
+        self._h2_header_source_ref: dict[str, str] | None = None
         self._h2_client_type = h2_client_type
         self._h2_client_options = dict(h2_client_options or {})
         self.createTime = int(time.time() * 1000)
@@ -72,6 +79,8 @@ class BiliRequest:
         except Exception:
             pass
         self._h2_client = None
+        self._h2_cookies_synced = False
+        self._h2_last_header_mode = None
 
     def get_user_agent(self) -> str:
         return self.headers.get("user-agent", "")
@@ -202,8 +211,33 @@ class BiliRequest:
         method: str,
         is_json: bool,
     ) -> None:
+        mode = (method.lower(), bool(is_json))
+        if self._h2_header_source_ref is not self.headers:
+            self._h2_header_cache.clear()
+            self._h2_header_source_ref = self.headers
+            self._h2_last_header_mode = None
+        if self._h2_last_header_mode == mode:
+            return
+        cached_headers = self._h2_header_cache.get(mode)
+        if cached_headers is None:
+            cached_headers = self._build_h2_headers(method=mode[0], is_json=mode[1])
+            self._h2_header_cache[mode] = cached_headers
         client.headers.clear()
-        client.headers.update(self._build_h2_headers(method=method, is_json=is_json))
+        client.headers.update(cached_headers)
+        self._h2_last_header_mode = mode
+
+    def _sync_h2_cookies(self, client: AbstractH2Client, *, force: bool = False) -> None:
+        if self._h2_cookies_synced and not force:
+            return
+        for cookie in self.cookieManager.get_cookies(force=True) or []:
+            name = cookie.get("name")
+            value = cookie.get("value")
+            if name and value is not None:
+                client.cookies.set(name, value, domain=".bilibili.com")
+        self._h2_cookies_synced = True
+
+    def invalidate_cookie_cache(self) -> None:
+        self._h2_cookies_synced = False
 
     def prewarm_h2_connection(self, url: str) -> None:
         import httpx
@@ -212,11 +246,13 @@ class BiliRequest:
             self._h2_client = self._build_h2_client()
         client = self._h2_client
         self._refresh_h2_headers(client, method="head", is_json=False)
-        for cookie in self.cookieManager.get_cookies(force=True) or []:
-            name = cookie.get("name")
-            value = cookie.get("value")
-            if name and value is not None:
-                client.cookies.set(name, value, domain=".bilibili.com")
+        self._sync_h2_cookies(client, force=True)
+        prewarm_fn = getattr(client, "prewarm", None)
+        if callable(prewarm_fn):
+            try:
+                prewarm_fn(url)
+            except Exception:
+                pass
         try:
             client.head(url)
         except httpx.HTTPError:
@@ -227,21 +263,17 @@ class BiliRequest:
         return "".join(random.choice([c, f"%{ord(c):02x}"]) for c in path)
 
     def _h2_send(self, method: str, url: str, data=None, isJson=False):
-        parsed_url = urllib.parse.urlparse(url)
-
-        if "createV2" in parsed_url.path:
-            new_path = BiliRequest._random_quote(parsed_url.path)
-            url = urllib.parse.urlunparse(parsed_url._replace(path=new_path))
+        if "createV2" in url:
+            parsed_url = urllib.parse.urlparse(url)
+            if "createV2" in parsed_url.path:
+                new_path = BiliRequest._random_quote(parsed_url.path)
+                url = urllib.parse.urlunparse(parsed_url._replace(path=new_path))
 
         if self._h2_client is None:
             self._h2_client = self._build_h2_client()
         client = self._h2_client
         self._refresh_h2_headers(client, method=method, is_json=isJson)
-        for cookie in self.cookieManager.get_cookies(force=True) or []:
-            name = cookie.get("name")
-            value = cookie.get("value")
-            if name and value is not None:
-                client.cookies.set(name, value, domain=".bilibili.com")
+        self._sync_h2_cookies(client)
         if method.lower() == "post":
             return (
                 client.post(url, json=data) if isJson else client.post(url, data=data)
@@ -291,7 +323,12 @@ class BiliRequest:
         response.raise_for_status()
         self.clear_request_count()
         self.mark_current_proxy_success()
-        if response.json().get("msg", "") == "请先登录":
+        raw_content = getattr(response, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            if _LOGIN_REQUIRED_BYTES in raw_content:
+                if response.json().get("msg", "") == "请先登录":
+                    raise RuntimeError("当前未登录，请重新登陆")
+        elif response.json().get("msg", "") == "请先登录":
             raise RuntimeError("当前未登录，请重新登陆")
         return response
 
