@@ -9,6 +9,7 @@ permissions:
 jobs:
   publish:
     name: Build and publish
+    if: github.repository == 'mikumifa/biliTickerBuy'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
