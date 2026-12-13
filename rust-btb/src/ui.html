@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>BTB Rust Core</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --card: #181c25;
+    --border: #262c3a;
+    --text: #e6ebf5;
+    --muted: #8b95a7;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    padding: 14px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "MiSans", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .badge {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(34,197,94,0.16);
+    color: var(--ok);
+    border: 1px solid rgba(34,197,94,0.35);
+  }
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .tab {
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 9px 6px;
+    border-radius: 10px;
+    text-align: center;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .tab.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  .kv {
+    display: flex;
+    justify-content: space-between;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+  }
+  .kv:last-child { border-bottom: none; }
+  .muted { color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #10141d;
+    color: var(--text);
+    font-size: 14px;
+  }
+  button {
+    width: 100%;
+    margin-top: 12px;
+    padding: 11px;
+    border: none;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.secondary {
+    background: #252c3b;
+    color: var(--text);
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  pre {
+    background: #10141d;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    font-size: 12px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    margin: 10px 0 0;
+    color: #cbd5e1;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <h1>BTB Rust Core</h1>
+    <span class="badge" id="statusBadge">Rust 运行中</span>
+  </header>
+
+  <div class="tabs">
+    <div class="tab active" onclick="switchTab('clock', this)">国内授时</div>
+    <div class="tab" onclick="switchTab('notify', this)">推送配置</div>
+    <div class="tab" onclick="switchTab('system', this)">运行状态</div>
+  </div>
+
+  <div id="panel-clock" class="panel active">
+    <div class="card">
+      <h2>中国大陆多源 SNTP 单调时钟</h2>
+      <div class="kv"><span class="muted">校准时间</span><span class="mono" id="clockNow">--</span></div>
+      <div class="kv"><span class="muted">授时源</span><span class="mono" id="ntpSource">--</span></div>
+      <div class="kv"><span class="muted">时钟偏差</span><span class="mono" id="ntpOffset">--</span></div>
+      <div class="kv"><span class="muted">最低 RTT</span><span class="mono" id="ntpRtt">--</span></div>
+      <button onclick="syncNtp()">立即并行校准 (阿里云 / 腾讯云 / 国家授时中心)</button>
+    </div>
+  </div>
+
+  <div id="panel-notify" class="panel">
+    <div class="card">
+      <h2>推送通道 (国内直连)</h2>
+      <label>Bark 推送地址</label>
+      <input id="barkUrl" placeholder="https://api.day.app/你的Key">
+      <label>Server酱 SendKey</label>
+      <input id="scKey" placeholder="SCT...">
+      <label>PushPlus Token</label>
+      <input id="ppToken" placeholder="PushPlus Token">
+      <button onclick="saveNotify()">保存配置</button>
+      <button class="secondary" onclick="testNotify()">发送测试通知</button>
+      <pre id="notifyLog">等待操作...</pre>
+    </div>
+  </div>
+
+  <div id="panel-system" class="panel">
+    <div class="card">
+      <h2>本地引擎与扩展接口</h2>
+      <div class="kv"><span class="muted">内核版本</span><span class="mono" id="sysVer">--</span></div>
+      <div class="kv"><span class="muted">运行模式</span><span class="mono">Pure Rust + Tokio + Axum</span></div>
+      <div class="kv"><span class="muted">离线 UI</span><span class="mono">零外部 CDN 内嵌</span></div>
+      <div class="kv"><span class="muted">本地 API</span><span class="mono">/api/health, /api/ntp/sync</span></div>
+    </div>
+  </div>
+
+<script>
+let baseOffsetMs = 0;
+
+function switchTab(id, el) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('panel-' + id).classList.add('active');
+}
+
+function fmtTime(ms) {
+  const d = new Date(ms);
+  const pad = (n, l = 2) => String(n).padStart(l, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
+setInterval(() => {
+  document.getElementById('clockNow').textContent = fmtTime(Date.now() - baseOffsetMs);
+}, 50);
+
+async function loadState() {
+  try {
+    const [h, n, c] = await Promise.all([
+      fetch('/api/health').then(r => r.json()),
+      fetch('/api/ntp/status').then(r => r.json()),
+      fetch('/api/config').then(r => r.json())
+    ]);
+    document.getElementById('sysVer').textContent = h.version || '3.0.0';
+    applyNtp(n);
+    document.getElementById('barkUrl').value = c.bark_url || '';
+    document.getElementById('scKey').value = c.serverchan_key || '';
+    document.getElementById('ppToken').value = c.pushplus_token || '';
+  } catch (e) {
+    document.getElementById('statusBadge').textContent = '连接异常';
+  }
+}
+
+function applyNtp(n) {
+  baseOffsetMs = n.offset_ms || 0;
+  document.getElementById('ntpSource').textContent = n.server || 'local';
+  document.getElementById('ntpOffset').textContent = `${(n.offset_ms || 0).toFixed(2)} ms`;
+  document.getElementById('ntpRtt').textContent = `${(n.rtt_ms || 0).toFixed(2)} ms`;
+}
+
+async function syncNtp() {
+  document.getElementById('ntpSource').textContent = '校准中...';
+  const res = await fetch('/api/ntp/sync', { method: 'POST' }).then(r => r.json());
+  applyNtp(res);
+}
+
+async function saveNotify() {
+  const payload = {
+    bark_url: document.getElementById('barkUrl').value,
+    serverchan_key: document.getElementById('scKey').value,
+    pushplus_token: document.getElementById('ppToken').value
+  };
+  await fetch('/api/config/notify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  document.getElementById('notifyLog').textContent = '推送配置已保存到本地。';
+}
+
+async function testNotify() {
+  document.getElementById('notifyLog').textContent = '正在发送测试通知...';
+  const res = await fetch('/api/notify/test', { method: 'POST' }).then(r => r.json());
+  document.getElementById('notifyLog').textContent = JSON.stringify(res, null, 2);
+}
+
+loadState();
+</script>
+</body>
+</html>

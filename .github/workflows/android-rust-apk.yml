@@ -1,0 +1,92 @@
+name: Build Android Rust APK
+
+on:
+  push:
+    branches:
+      - feat/rust-turbo-apk
+    tags:
+      - 'v*-rust*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (with aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust-btb/Cargo.toml
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Cross-compile libbtb_core.so (arm64-v8a)
+        working-directory: rust-btb
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          mkdir -p ../android-rust/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -o ../android-rust/app/src/main/jniLibs build --release
+          ls -lh ../android-rust/app/src/main/jniLibs/arm64-v8a/libbtb_core.so
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate signing keystore and build Release APK
+        working-directory: android-rust
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/btb-rust-release.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass btbrust123 \
+            -keypass btbrust123 \
+            -alias btbrust \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=BTB Rust, OU=Mobile, O=BTB, L=Suzhou, ST=JS, C=CN"
+          export BTB_KEYSTORE_PATH="$KEYSTORE_PATH"
+          export BTB_KEYSTORE_PASS="btbrust123"
+          export BTB_KEY_ALIAS="btbrust"
+          export BTB_KEY_PASS="btbrust123"
+          gradle :app:assembleRelease --no-daemon --stacktrace
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/app-release.apk ../dist/btb-rust-turbo.apk
+          cd ../dist
+          sha256sum btb-rust-turbo.apk > btb-rust-turbo.apk.sha256
+          ls -lh btb-rust-turbo.apk btb-rust-turbo.apk.sha256
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: btb-rust-turbo-apk
+          path: |
+            dist/btb-rust-turbo.apk
+            dist/btb-rust-turbo.apk.sha256
+          retention-days: 30
+
+      - name: Publish to GitHub Releases (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/btb-rust-turbo.apk
+            dist/btb-rust-turbo.apk.sha256
+          generate_release_notes: true
