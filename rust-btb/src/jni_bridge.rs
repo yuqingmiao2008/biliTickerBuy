@@ -31,10 +31,10 @@ mod android_jni {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_com_btb_rust_BtbNative_startServer(
-        mut env: JNIEnv,
-        _class: JClass,
-        data_dir: JString,
+    pub extern "system" fn Java_com_btb_rust_BtbNative_startServer<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        data_dir: JString<'local>,
     ) -> jint {
         let dir_str: String = match env.get_string(&data_dir) {
             Ok(s) => s.into(),
@@ -60,9 +60,9 @@ mod android_jni {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_com_btb_rust_BtbNative_stopServer(
-        _env: JNIEnv,
-        _class: JClass,
+    pub extern "system" fn Java_com_btb_rust_BtbNative_stopServer<'local>(
+        _env: JNIEnv<'local>,
+        _class: JClass<'local>,
     ) {
         let mut guard = get_engine().lock();
         if let Some(mut handle) = guard.server.take() {
@@ -71,9 +71,9 @@ mod android_jni {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_com_btb_rust_BtbNative_getPort(
-        _env: JNIEnv,
-        _class: JClass,
+    pub extern "system" fn Java_com_btb_rust_BtbNative_getPort<'local>(
+        _env: JNIEnv<'local>,
+        _class: JClass<'local>,
     ) -> jint {
         let guard = get_engine().lock();
         guard

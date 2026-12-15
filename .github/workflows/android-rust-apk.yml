@@ -27,15 +27,16 @@ jobs:
         run: cargo test --manifest-path rust-btb/Cargo.toml
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Cross-compile libbtb_core.so (arm64-v8a)
         working-directory: rust-btb
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n1)}}"
+          echo "Using Android NDK: $NDK_DIR"
+          export ANDROID_NDK_HOME="$NDK_DIR"
           mkdir -p ../android-rust/app/src/main/jniLibs
-          cargo ndk -t arm64-v8a -o ../android-rust/app/src/main/jniLibs build --release
+          cargo ndk -t arm64-v8a -p 26 -o ../android-rust/app/src/main/jniLibs build --release
           ls -lh ../android-rust/app/src/main/jniLibs/arm64-v8a/libbtb_core.so
 
       - name: Setup JDK 17
