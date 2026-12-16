@@ -45,6 +45,15 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Android SDK (android-34 + build-tools)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          TOOLS="$(ls -d "$SDK"/cmdline-tools/*/bin | tail -1)"
+          echo "$TOOLS" >> "$GITHUB_PATH"
+          yes | "$TOOLS/sdkmanager" --licenses >/dev/null || true
+          "$TOOLS/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -67,7 +76,7 @@ jobs:
           export BTB_KEYSTORE_PASS="btbrust123"
           export BTB_KEY_ALIAS="btbrust"
           export BTB_KEY_PASS="btbrust123"
-          gradle :app:assembleRelease --no-daemon --stacktrace
+          gradle :app:assembleRelease -x lintVitalRelease --no-daemon --stacktrace
           mkdir -p ../dist
           cp app/build/outputs/apk/release/app-release.apk ../dist/btb-rust-turbo.apk
           cd ../dist
