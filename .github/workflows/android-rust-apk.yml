@@ -59,9 +59,16 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Generate signing keystore and build Release APK
+      - name: Build and sign Release APK
         working-directory: android-rust
         run: |
+          set -euo pipefail
+          if ! gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+            echo "::error::$(grep -E 'FAILURE:|What went wrong:|Caused by:|> |error:' /tmp/gradle.log | tail -n 15 | tr '\n' ' ')"
+            exit 1
+          fi
+          APK_IN="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          echo "Found APK: $APK_IN"
           KEYSTORE_PATH="$RUNNER_TEMP/btb-rust-release.jks"
           keytool -genkeypair -v \
             -keystore "$KEYSTORE_PATH" \
@@ -72,13 +79,14 @@ jobs:
             -keysize 2048 \
             -validity 10000 \
             -dname "CN=BTB Rust, OU=Mobile, O=BTB, L=Suzhou, ST=JS, C=CN"
-          export BTB_KEYSTORE_PATH="$KEYSTORE_PATH"
-          export BTB_KEYSTORE_PASS="btbrust123"
-          export BTB_KEY_ALIAS="btbrust"
-          export BTB_KEY_PASS="btbrust123"
-          gradle :app:assembleRelease -x lintVitalRelease --no-daemon --stacktrace
+          BT="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n 1)"
           mkdir -p ../dist
-          cp app/build/outputs/apk/release/app-release.apk ../dist/btb-rust-turbo.apk
+          "$BT/zipalign" -f -p 4 "$APK_IN" /tmp/aligned.apk
+          "$BT/apksigner" sign --ks "$KEYSTORE_PATH" \
+            --ks-key-alias btbrust \
+            --ks-pass pass:btbrust123 \
+            --key-pass pass:btbrust123 \
+            --out ../dist/btb-rust-turbo.apk /tmp/aligned.apk
           cd ../dist
           sha256sum btb-rust-turbo.apk > btb-rust-turbo.apk.sha256
           ls -lh btb-rust-turbo.apk btb-rust-turbo.apk.sha256

@@ -10,23 +10,11 @@ android {
         applicationId "com.btb.rust"
         minSdk 26
         targetSdk 34
-        versionCode 30003
-        versionName "3.0.3-rust"
+        versionCode 30004
+        versionName "3.0.4-rust"
 
         ndk {
             abiFilters 'arm64-v8a'
-        }
-    }
-
-    signingConfigs {
-        release {
-            def ksPath = System.getenv("BTB_KEYSTORE_PATH")
-            if (ksPath != null && new File(ksPath).exists()) {
-                storeFile file(ksPath)
-                storePassword System.getenv("BTB_KEYSTORE_PASS") ?: "btbrust123"
-                keyAlias System.getenv("BTB_KEY_ALIAS") ?: "btbrust"
-                keyPassword System.getenv("BTB_KEY_PASS") ?: "btbrust123"
-            }
         }
     }
 
@@ -34,12 +22,6 @@ android {
         release {
             minifyEnabled false
             shrinkResources false
-            def ksPath = System.getenv("BTB_KEYSTORE_PATH")
-            if (ksPath != null && new File(ksPath).exists()) {
-                signingConfig signingConfigs.release
-            } else {
-                signingConfig signingConfigs.debug
-            }
         }
     }
 
@@ -58,8 +40,4 @@ android {
             useLegacyPackaging = true
         }
     }
-}
-
-dependencies {
-    implementation 'androidx.appcompat:appcompat:1.7.0'
 }
