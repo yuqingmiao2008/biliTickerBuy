@@ -10,8 +10,8 @@ android {
         applicationId "com.btb.rust"
         minSdk 26
         targetSdk 34
-        versionCode 30005
-        versionName "3.0.5-rust"
+        versionCode 30006
+        versionName "3.0.6-rust"
 
         ndk {
             abiFilters 'arm64-v8a'

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bili::{errno_of, msg_of, BiliClient};
+use crate::site::LogBuffer;
 use crate::ntp::TimeEngine;
 
 fn default_count() -> u32 {
@@ -59,6 +60,7 @@ pub struct BuyStatus {
 pub struct BuyEngine {
     status: RwLock<BuyStatus>,
     cancel: Arc<AtomicBool>,
+    logs: Arc<LogBuffer>,
 }
 
 impl BuyEngine {
@@ -69,11 +71,16 @@ impl BuyEngine {
                 ..Default::default()
             }),
             cancel: Arc::new(AtomicBool::new(false)),
+            logs: Arc::new(LogBuffer::new()),
         }
     }
 
     pub fn snapshot(&self) -> BuyStatus {
         self.status.read().clone()
+    }
+
+    pub fn logs(&self) -> Arc<LogBuffer> {
+        self.logs.clone()
     }
 
     pub fn reset(&self) {
@@ -110,6 +117,13 @@ impl BuyEngine {
         }
         s.running = !matches!(stage, "success" | "failed" | "stopped");
         s.updated_ms = crate::ntp::system_now_ms() as i64;
+        let line = if s.message.is_empty() {
+            format!("[{}] #{}", s.stage, s.attempts)
+        } else {
+            format!("[{}] #{} {}", s.stage, s.attempts, s.message)
+        };
+        drop(s);
+        self.logs.push(line);
     }
 
     pub fn cancelled(&self) -> bool {

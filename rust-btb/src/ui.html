@@ -1,384 +1,443 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>BTB Rust Core</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTB 手机版</title>
 <style>
-  :root {
-    --bg: #0f1117;
-    --card: #181c25;
-    --border: #262c3a;
-    --text: #e6ebf5;
-    --muted: #8b95a7;
-    --accent: #3b82f6;
-    --ok: #22c55e;
-    --warn: #f59e0b;
-    --err: #ef4444;
-  }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  body {
-    margin: 0;
-    padding: 14px;
-    background: var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "MiSans", sans-serif;
-    font-size: 14px;
-    line-height: 1.5;
-  }
-  header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 14px;
-  }
-  h1 { font-size: 18px; margin: 0; font-weight: 600; }
-  .badge {
-    font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(34,197,94,0.16);
-    color: var(--ok);
-    border: 1px solid rgba(34,197,94,0.35);
-  }
-  .tabs {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-    margin-bottom: 14px;
-  }
-  .tab {
-    background: var(--card);
-    border: 1px solid var(--border);
-    color: var(--muted);
-    padding: 9px 6px;
-    border-radius: 10px;
-    text-align: center;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  .tab.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 14px;
-    margin-bottom: 12px;
-  }
-  .card h2 { font-size: 15px; margin: 0 0 10px; }
-  .kv {
-    display: flex;
-    justify-content: space-between;
-    padding: 6px 0;
-    border-bottom: 1px solid rgba(255,255,255,0.05);
-  }
-  .kv:last-child { border-bottom: none; }
-  .muted { color: var(--muted); }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
-  input {
-    width: 100%;
-    padding: 10px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: #10141d;
-    color: var(--text);
-    font-size: 14px;
-  }
-  button {
-    width: 100%;
-    margin-top: 12px;
-    padding: 11px;
-    border: none;
-    border-radius: 10px;
-    background: var(--accent);
-    color: #fff;
-    font-size: 14px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  button.secondary {
-    background: #252c3b;
-    color: var(--text);
-  }
-  .panel { display: none; }
-  .panel.active { display: block; }
-  pre {
-    background: #10141d;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px;
-    font-size: 12px;
-    overflow-x: auto;
-    white-space: pre-wrap;
-    margin: 10px 0 0;
-    color: #cbd5e1;
-  }
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; }
+header { padding: 14px 16px; background: #1b1b1b; font-weight: 600; border-bottom: 1px solid #2a2a2a; }
+.credit { margin-top: 4px; font-size: 12px; font-weight: 400; color: #999; line-height: 1.6; }
+.credit b { color: #ff99bb; font-weight: 600; }
+main { padding: 14px; display: grid; gap: 14px; }
+.card { background: #1b1b1b; border: 1px solid #2a2a2a; border-radius: 12px; padding: 14px; }
+.card h2 { margin: 0 0 10px; font-size: 15px; color: #ff6699; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+button { background: #ff6699; color: #fff; border: 0; border-radius: 10px; padding: 10px 16px; font-size: 14px; }
+button.ghost { background: #2a2a2a; }
+input, textarea { width: 100%; background: #121212; color: #eee; border: 1px solid #333; border-radius: 8px; padding: 8px; font-size: 13px; }
+textarea { min-height: 140px; font-family: ui-monospace, monospace; }
+#qr { background: #fff; width: 220px; height: 220px; border-radius: 10px; display: none; }
+.muted { color: #999; font-size: 12px; }
+#logs { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; max-height: 45vh; overflow: auto; background: #0b0b0b; border-radius: 8px; padding: 8px; }
+.ticket-list { max-height: 240px; overflow: auto; border: 1px solid #262626; border-radius: 8px; padding: 6px 8px; margin-top: 6px; }
+.ok { color: #4ade80; } .err { color: #f87171; }
 </style>
 </head>
 <body>
-  <header>
-    <h1>BTB Rust Core</h1>
-    <span class="badge" id="statusBadge">Rust 运行中</span>
-  </header>
-
-  <div class="tabs">
-    <div class="tab active" onclick="switchTab('clock', this)">国内授时</div>
-    <div class="tab" onclick="switchTab('buy', this)">抢票</div>
-    <div class="tab" onclick="switchTab('notify', this)">推送配置</div>
-    <div class="tab" onclick="switchTab('system', this)">运行状态</div>
-  </div>
-
-  <div id="panel-clock" class="panel active">
-    <div class="card">
-      <h2>中国大陆多源 SNTP 单调时钟</h2>
-      <div class="kv"><span class="muted">校准时间</span><span class="mono" id="clockNow">--</span></div>
-      <div class="kv"><span class="muted">授时源</span><span class="mono" id="ntpSource">--</span></div>
-      <div class="kv"><span class="muted">时钟偏差</span><span class="mono" id="ntpOffset">--</span></div>
-      <div class="kv"><span class="muted">最低 RTT</span><span class="mono" id="ntpRtt">--</span></div>
-      <button onclick="syncNtp()">立即并行校准 (阿里云 / 腾讯云 / 国家授时中心)</button>
+<header>
+  biliTickerBuy 独立版
+  <div class="credit">原作：<b>mikumifa</b> / biliTickerBuy（github.com/mikumifa/biliTickerBuy）<br>二创：<b>yuqingmiao2008</b>（github.com/yuqingmiao2008）</div>
+</header>
+<main>
+  <section class="card">
+    <h2>账号</h2>
+    <div id="loginState" class="muted">检查中…</div>
+    <div class="row" style="margin-top:10px">
+      <button id="qrBtn">生成登录二维码</button>
+      <button id="refreshBtn" class="ghost">刷新账号</button>
     </div>
-  </div>
+    <div id="qrWrap" style="margin-top:12px; display:none">
+      <div id="qr"></div>
+      <div class="muted" id="qrHint">用 B 站 App 扫码</div>
+    </div>
+    <div id="accounts" class="muted" style="margin-top:8px"></div>
+  </section>
 
-  <div id="panel-notify" class="panel">
-    <div class="card">
-      <h2>推送通道 (国内直连)</h2>
-      <label>Bark 推送地址</label>
-      <input id="barkUrl" placeholder="https://api.day.app/你的Key">
-      <label>Server酱 SendKey</label>
-      <input id="scKey" placeholder="SCT...">
-      <label>PushPlus Token</label>
-      <input id="ppToken" placeholder="PushPlus Token">
-      <button onclick="saveNotify()">保存配置</button>
-      <button class="secondary" onclick="testNotify()">发送测试通知</button>
-      <pre id="notifyLog">等待操作...</pre>
+  <section class="card">
+    <h2>项目</h2>
+    <div class="row">
+      <input id="keyword" placeholder="搜活动名，比如 BW2026 / 演唱会名">
+      <button id="searchBtn">搜索</button>
     </div>
-  </div>
+    <div id="searchResults" style="margin-top:8px"></div>
+    <div class="row" style="margin-top:8px">
+      <input id="project" placeholder="项目 ID，或 show.bilibili.com / b23.tv 链接">
+      <button id="pullBtn">拉取票档</button>
+    </div>
+    <div id="projectInfo" class="muted" style="margin-top:8px"></div>
+    <div id="tickets" style="margin-top:8px"></div>
+    <div id="buyers" style="margin-top:8px"></div>
+    <div id="addr" style="margin-top:8px"></div>
+    <div class="row" style="margin-top:8px">
+      <label class="muted">联系人手机号</label>
+      <input id="phoneInput" type="tel" inputmode="numeric" maxlength="11" placeholder="下单用，11 位真实手机号">
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="buildBtn">生成配置</button>
+    </div>
+    <div id="buildMsg" class="muted" style="margin-top:6px"></div>
+  </section>
 
-  <div id="panel-buy" class="panel">
-    <div class="card">
-      <h2>扫码登录</h2>
-      <div class="kv"><span class="muted">登录状态</span><span class="mono" id="loginState">检测中...</span></div>
-      <button onclick="startLogin()">获取登录二维码</button>
-      <div id="qrBox" style="margin-top:10px"></div>
-      <pre id="loginLog">等待操作...</pre>
+  <section class="card">
+    <h2>配置</h2>
+    <div class="row">
+      <label class="muted">开抢日期</label>
+      <input id="dateStart" type="date">
+      <label class="muted">时间</label>
+      <input id="timeStart" type="time" step="1">
     </div>
-    <div class="card">
-      <h2>项目 / 场次</h2>
-      <label>project_id</label>
-      <input id="projectId" placeholder="例如 1001234">
-      <button onclick="loadProject()">查询项目</button>
-      <button class="secondary" onclick="loadBuyers()">读取实名购票人</button>
-      <pre id="projectLog">--</pre>
+    <div class="row" style="margin-top:8px">
+      <button id="useSaleBtn" class="ghost">用所选票档开售时间</button>
+      <span class="muted">两个都留空 = 立即开抢（热门场请务必填时间，提前请求可能触发 100041 封禁会员购）</span>
     </div>
-    <div class="card">
-      <h2>自动购票</h2>
-      <label>screen_id（场次）</label><input id="screenId">
-      <label>sku_id（票档）</label><input id="skuId">
-      <label>单价（分）</label><input id="payMoney" value="0">
-      <label>数量</label><input id="count" value="1">
-      <label>开抢时间（留空立即开始，格式 2026-12-20 12:00:00）</label><input id="startAt">
-      <label>购票人 buyer_info（JSON 数组）</label>
-      <input id="buyerInfo" placeholder='[{"id":1,"name":"张三"}]'>
-      <button onclick="startBuy()">开始抢票</button>
-      <button class="secondary" onclick="stopBuy()">停止</button>
-      <pre id="buyLog">--</pre>
+    <div class="row" style="margin-top:8px">
+      <label class="muted">间隔(ms)</label>
+      <input id="interval" type="number" min="10" max="5000" value="500">
+      <label class="muted"><input id="multi" type="checkbox" style="width:auto"> 多账号并发</label>
     </div>
-  </div>
+    <div class="muted" style="margin:8px 0 6px">抢票配置 JSON（生成配置后粘贴/导入的内容）</div>
+    <textarea id="configText" placeholder='{"screen_id": ..., "sku_id": ..., "buyer_info": [...], ...}'></textarea>
+    <div class="muted" style="margin-top:6px">配置里的 pay_money 单位是“分”，6800 = ¥68.00，属正常</div>
+    <div class="row" style="margin-top:10px">
+      <input id="presetName" placeholder="方案名，如 BW2027-D1">
+      <button id="savePreset">保存方案</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <select id="presetSelect" style="flex:1;background:#121212;color:#eee;border:1px solid #333;border-radius:8px;padding:8px"></select>
+      <button id="loadPreset" class="ghost">载入</button>
+      <button id="delPreset" class="ghost">删除</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="file" type="file" accept=".json,application/json" style="border:0;padding:0">
+    </div>
+  </section>
 
-  <div id="panel-system" class="panel">
-    <div class="card">
-      <h2>本地引擎与扩展接口</h2>
-      <div class="kv"><span class="muted">内核版本</span><span class="mono" id="sysVer">--</span></div>
-      <div class="kv"><span class="muted">运行模式</span><span class="mono">Pure Rust + Tokio + Axum</span></div>
-      <div class="kv"><span class="muted">离线 UI</span><span class="mono">零外部 CDN 内嵌</span></div>
-      <div class="kv"><span class="muted">本地 API</span><span class="mono">/api/health, /api/ntp/sync</span></div>
+  <section class="card">
+    <h2>回流监控</h2>
+    <div class="muted">只读轮询票档状态；发现目标 SKU 可购时自动用上面的配置开抢。建议 3000ms 起。</div>
+    <div class="row" style="margin-top:8px">
+      <label class="muted">间隔(ms)</label>
+      <input id="monitorInterval" type="number" min="1000" max="10000" value="3000">
+      <label class="muted"><input id="monitorAuto" type="checkbox" style="width:auto" checked> 自动开抢</label>
     </div>
-  </div>
+    <div class="row" style="margin-top:8px">
+      <button id="monitorStart">开始监控</button>
+      <button id="monitorStop" class="ghost">停止监控</button>
+    </div>
+    <div id="monitorInfo" class="muted" style="margin-top:6px">未运行</div>
+  </section>
 
+  <section class="card">
+    <h2>运行</h2>
+    <div id="runState" class="muted">空闲</div>
+    <div class="row" style="margin-top:10px">
+      <button id="startBtn">开始抢票</button>
+      <button id="stopBtn" class="ghost">停止</button>
+    </div>
+    <div id="payment" style="margin-top:10px"></div>
+  </section>
+
+  <section class="card">
+    <h2>日志</h2>
+    <div id="logs"></div>
+  </section>
+</main>
 <script>
-let baseOffsetMs = 0;
+let qrKey = null, logOffset = 0;
+const $ = (id) => document.getElementById(id);
 
-function switchTab(id, el) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  el.classList.add('active');
-  document.getElementById('panel-' + id).classList.add('active');
+async function api(path, body) {
+  const opt = body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {};
+  const res = await fetch(path, opt);
+  return res.json();
 }
 
-function fmtTime(ms) {
-  const d = new Date(ms);
-  const pad = (n, l = 2) => String(n).padStart(l, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
-}
-
-setInterval(() => {
-  document.getElementById('clockNow').textContent = fmtTime(Date.now() - baseOffsetMs);
-}, 50);
-
-async function loadState() {
+async function refreshStatus() {
   try {
-    const [h, n, c] = await Promise.all([
-      fetch('/api/health').then(r => r.json()),
-      fetch('/api/ntp/status').then(r => r.json()),
-      fetch('/api/config').then(r => r.json())
-    ]);
-    document.getElementById('sysVer').textContent = h.version || '3.0.0';
-    applyNtp(n);
-    document.getElementById('barkUrl').value = c.bark_url || '';
-    document.getElementById('scKey').value = c.serverchan_key || '';
-    document.getElementById('ppToken').value = c.pushplus_token || '';
-  } catch (e) {
-    document.getElementById('statusBadge').textContent = '连接异常';
-  }
-}
-
-function applyNtp(n) {
-  baseOffsetMs = n.offset_ms || 0;
-  document.getElementById('ntpSource').textContent = n.server || 'local';
-  document.getElementById('ntpOffset').textContent = `${(n.offset_ms || 0).toFixed(2)} ms`;
-  document.getElementById('ntpRtt').textContent = `${(n.rtt_ms || 0).toFixed(2)} ms`;
-}
-
-async function syncNtp() {
-  document.getElementById('ntpSource').textContent = '校准中...';
-  const res = await fetch('/api/ntp/sync', { method: 'POST' }).then(r => r.json());
-  applyNtp(res);
-}
-
-async function saveNotify() {
-  const payload = {
-    bark_url: document.getElementById('barkUrl').value,
-    serverchan_key: document.getElementById('scKey').value,
-    pushplus_token: document.getElementById('ppToken').value
-  };
-  await fetch('/api/config/notify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  document.getElementById('notifyLog').textContent = '推送配置已保存到本地。';
-}
-
-async function testNotify() {
-  document.getElementById('notifyLog').textContent = '正在发送测试通知...';
-  const res = await fetch('/api/notify/test', { method: 'POST' }).then(r => r.json());
-  document.getElementById('notifyLog').textContent = JSON.stringify(res, null, 2);
-}
-
-// ---------------- 抢票 ----------------
-let qrKey = null, qrTimer = null;
-
-async function refreshLogin() {
-  try {
-    const r = await fetch('/api/login/status').then(r => r.json());
-    document.getElementById('loginState').textContent = r.logged_in
-      ? `已登录：${r.uname || r.mid}` : (r.has_cookie ? 'Cookie 已失效' : '未登录');
-  } catch (e) { /* ignore */ }
-}
-
-async function startLogin() {
-  document.getElementById('loginLog').textContent = '正在获取二维码...';
-  const r = await fetch('/api/login/qr', { method: 'POST' }).then(r => r.json());
-  if (!r.ok) { document.getElementById('loginLog').textContent = '失败：' + r.error; return; }
-  qrKey = r.qrcode_key;
-  document.getElementById('qrBox').innerHTML = r.svg || ('<a href="' + r.url + '">打开登录链接</a>');
-  document.getElementById('loginLog').textContent = '请用 B 站 App 扫码';
-  clearTimeout(qrTimer);
-  pollLogin();
-}
-
-async function pollLogin() {
-  if (!qrKey) return;
-  try {
-    const r = await fetch('/api/login/qr/poll?key=' + encodeURIComponent(qrKey)).then(r => r.json());
-    if (r.logged_in) {
-      document.getElementById('loginLog').textContent = `登录成功：${r.uname || ''}`;
-      document.getElementById('qrBox').innerHTML = '';
-      refreshLogin();
-      return;
+    const s = await api('/api/status');
+    const login = s.login || {};
+    $('loginState').innerHTML = login.logged_in
+      ? '<span class="ok">已登录：' + (login.username || '') + '</span>'
+      : '<span class="err">未登录</span>';
+    if (!$('phoneInput').value && s.phone) $('phoneInput').value = s.phone;
+    $('accounts').textContent = (s.accounts || []).map(a => a.name).join(' / ') || '暂无已保存账号';
+    $('runState').textContent = s.running
+      ? ('运行中 · ' + (s.stage || '') + (s.order_id ? (' · 订单 ' + s.order_id) : ''))
+      : (s.finished ? ('已结束：' + s.finished) : '空闲');
+    if (s.payment_url) {
+      $('payment').innerHTML = '<a style="color:#4ade80" href="' + s.payment_url + '" target="_blank">打开支付链接</a>';
     }
-    document.getElementById('loginLog').textContent = `${r.message || '等待扫码'} (state=${r.state})`;
-    if (r.state !== 86038) qrTimer = setTimeout(pollLogin, 1500);
-  } catch (e) {
-    qrTimer = setTimeout(pollLogin, 2000);
-  }
+    const m = s.monitor || {};
+    if (m.running) {
+      $('monitorInfo').innerHTML = '<span class="ok">监控中</span> · ' + (m.last || '等待首次轮询') + (m.hits ? ' · 命中 ' + m.hits : '');
+    } else {
+      $('monitorInfo').textContent = m.hits ? ('监控已停止 · 命中 ' + m.hits + ' 次') : '未运行';
+    }
+  } catch (e) {}
 }
 
-async function loadProject() {
-  const pid = parseInt(document.getElementById('projectId').value || '0', 10);
-  if (!pid) return;
-  document.getElementById('projectLog').textContent = '查询中...';
-  const r = await fetch('/api/project/detail', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ project_id: pid })
-  }).then(r => r.json());
-  if (!r.ok) { document.getElementById('projectLog').textContent = '失败：' + r.error; return; }
-  const d = r.data || {};
-  const screens = (d.screen_list || d.screens || []).map(s => ({
-    id: s.id || s.screen_id, name: s.name || s.screen_name, skus: (s.ticket_list || s.skus || []).map(t => ({ id: t.id, desc: t.desc || t.name, price: t.price }))
-  }));
-  document.getElementById('projectLog').textContent = JSON.stringify({ id: d.id, name: d.name, screens }, null, 2);
-}
-
-async function loadBuyers() {
-  const pid = parseInt(document.getElementById('projectId').value || '0', 10);
-  if (!pid) return;
-  const r = await fetch('/api/buyers?project_id=' + pid).then(r => r.json());
-  document.getElementById('projectLog').textContent = JSON.stringify(r, null, 2);
-  if (r.ok && r.buyers && r.buyers.length) {
-    document.getElementById('buyerInfo').value = JSON.stringify(r.buyers.map(b => ({ id: b.id, name: b.name, id_card: b.id_card || '' })));
-  }
-}
-
-function parseStartAt() {
-  const v = (document.getElementById('startAt').value || '').trim();
-  if (!v) return 0;
-  const t = Date.parse(v.replace(' ', 'T'));
-  return isNaN(t) ? 0 : t;
-}
-
-async function startBuy() {
-  let buyer = [];
-  try { buyer = JSON.parse(document.getElementById('buyerInfo').value || '[]'); } catch (e) { buyer = []; }
-  const task = {
-    project_id: parseInt(document.getElementById('projectId').value || '0', 10),
-    screen_id: parseInt(document.getElementById('screenId').value || '0', 10),
-    sku_id: parseInt(document.getElementById('skuId').value || '0', 10),
-    pay_money: parseInt(document.getElementById('payMoney').value || '0', 10),
-    count: parseInt(document.getElementById('count').value || '1', 10),
-    buyer_info: buyer,
-    start_at_ms: parseStartAt()
-  };
-  const r = await fetch('/api/buy/start', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(task)
-  }).then(r => r.json());
-  document.getElementById('buyLog').textContent = JSON.stringify(r, null, 2);
-  refreshBuy();
-}
-
-async function stopBuy() {
-  await fetch('/api/buy/stop', { method: 'POST' });
-  refreshBuy();
-}
-
-async function refreshBuy() {
+async function refreshLogs() {
   try {
-    const s = await fetch('/api/buy/status').then(r => r.json());
-    document.getElementById('buyLog').textContent =
-      `阶段：${s.stage || 'idle'}\n次数：${s.attempts || 0}\n错误码：${s.errno ?? '-'}\n订单：${s.order_id || '-'}\n消息：${s.message || ''}`;
-  } catch (e) { /* ignore */ }
+    const r = await api('/api/logs?after=' + logOffset);
+    if (r.lines && r.lines.length) {
+      logOffset = r.next;
+      const box = $('logs');
+      box.textContent += r.lines.join('\n') + '\n';
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (e) {}
 }
 
-refreshLogin();
-refreshBuy();
-setInterval(refreshBuy, 1000);
+$('qrBtn').onclick = async () => {
+  $('qrHint').textContent = '生成中…';
+  const r = await api('/api/login/qr', {});
+  if (!r.ok) { $('qrHint').textContent = r.error || '失败'; return; }
+  qrKey = r.key;
+  $('qrWrap').style.display = 'block';
+  $('qr').style.display = 'block';
+  $('qr').innerHTML = r.svg;
+  $('qrHint').textContent = '用 B 站 App 扫码，成功后自动保存';
+  pollQr();
+};
 
-loadState();
+async function pollQr() {
+  if (!qrKey) return;
+  const r = await api('/api/login/poll', {key: qrKey});
+  if (r.ok && r.status === 'confirmed') {
+    $('qrHint').innerHTML = '<span class="ok">登录成功</span>';
+    qrKey = null;
+    refreshStatus();
+    return;
+  }
+  if (r.status === 'timeout') { setTimeout(pollQr, 1200); return; }
+  if (r.ok === false && r.status === 'failed') { $('qrHint').textContent = r.message || '登录失败'; qrKey = null; return; }
+  setTimeout(pollQr, 1200);
+}
+
+$('file').onchange = (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => { $('configText').value = reader.result; };
+  reader.readAsText(f);
+};
+
+async function refreshPresets() {
+  try {
+    const r = await api('/api/presets');
+    if (!r.ok) return;
+    const names = r.items || [];
+    $('presetSelect').innerHTML = names.length
+      ? names.map(n => '<option value="' + n + '">' + n + '</option>').join('')
+      : '<option value="">（暂无方案）</option>';
+  } catch (e) {}
+}
+
+$('savePreset').onclick = async () => {
+  const name = ($('presetName').value || '').trim();
+  if (!name) { $('buildMsg').textContent = '先填方案名'; return; }
+  const r = await api('/api/presets/save', {
+    name: name,
+    config_text: $('configText').value,
+    time_start: combinedTimeStart(),
+    interval: parseInt($('interval').value || '500', 10),
+    project_id: purchaseContext ? (purchaseContext.project_id || '') : '',
+    project_name: purchaseContext ? (purchaseContext.project_name || '') : ''
+  });
+  if (!r.ok) { $('buildMsg').textContent = r.error || '保存失败'; return; }
+  $('buildMsg').textContent = '方案已保存：' + name;
+  refreshPresets();
+};
+
+$('loadPreset').onclick = async () => {
+  const name = $('presetSelect').value;
+  if (!name) return;
+  const r = await api('/api/presets/load', {name: name});
+  if (!r.ok) { $('buildMsg').textContent = r.error || '载入失败'; return; }
+  const p = r.preset || {};
+  $('configText').value = p.config_text || '';
+  $('interval').value = p.interval || 500;
+  $('presetName').value = p.name || name;
+  const ts = String(p.time_start || '');
+  const m = ts.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?/);
+  if (m) {
+    $('dateStart').value = m[1];
+    $('timeStart').value = m[2] + ':' + (m[3] || '00');
+  }
+  if (p.project_id) $('project').value = p.project_id;
+  $('buildMsg').textContent = '已载入方案：' + name;
+};
+
+$('delPreset').onclick = async () => {
+  const name = $('presetSelect').value;
+  if (!name) return;
+  if (!confirm('删除方案 ' + name + '？')) return;
+  const r = await api('/api/presets/delete', {name: name});
+  $('buildMsg').textContent = r.ok ? ('已删除：' + name) : (r.error || '删除失败');
+  refreshPresets();
+};
+
+function combinedTimeStart() {
+  const date = $('dateStart').value;
+  if (!date) return '';
+  let time = $('timeStart').value || '00:00:00';
+  if (time.length === 5) time += ':00';
+  return date + 'T' + time;
+}
+
+$('useSaleBtn').onclick = () => {
+  if (!purchaseContext) { alert('先拉取票档'); return; }
+  const el = document.querySelector('input[name=ticket]:checked');
+  if (!el) { alert('先选票档'); return; }
+  const ticket = (purchaseContext.ticket_options || [])[parseInt(el.value, 10)] || {};
+  const raw = String(ticket.sale_start || '').trim();
+  const match = raw.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!match) { alert('这个票档没有可用的开售时间'); return; }
+  $('dateStart').value = match[1] + '-' + match[2] + '-' + match[3];
+  $('timeStart').value = match[4] + ':' + match[5] + ':' + (match[6] || '00');
+};
+
+const btbOpenedAt = Date.now();
+let btbTouches = 0;
+let btbVisibility = 0;
+window.addEventListener('pointerup', () => { btbTouches = Math.min(255, btbTouches + 1); }, { passive: true });
+document.addEventListener('visibilitychange', () => { btbVisibility = Math.min(255, btbVisibility + 1); });
+
+function browserFingerprint() {
+  const width = Math.round(window.innerWidth || 0);
+  const height = Math.round(window.innerHeight || 0);
+  return {
+    state: {
+      scrollX: Math.round(window.scrollX || 0),
+      scrollY: Math.round(window.scrollY || 0),
+      innerWidth: width,
+      innerHeight: height,
+      outerWidth: Math.round(window.outerWidth || width),
+      outerHeight: Math.round(window.outerHeight || height),
+      screenX: Math.round(window.screenX || 0),
+      screenY: Math.round(window.screenY || 0),
+      screenWidth: Math.round(screen.width || width),
+      screenHeight: Math.round(screen.height || height),
+      screenAvailWidth: Math.round(screen.availWidth || screen.width || width)
+    },
+    history_length: history.length,
+    user_agent_length: navigator.userAgent.length,
+    device_pixel_ratio: window.devicePixelRatio || 1,
+    touchend: btbTouches,
+    visibilitychange: btbVisibility,
+    elapsed_seconds: Math.min(65535, Math.floor((Date.now() - btbOpenedAt) / 1000))
+  };
+}
+
+$('startBtn').onclick = async () => {
+  const text = $('configText').value.trim();
+  if (!text) { alert('先填入抢票配置 JSON'); return; }
+  const browser = browserFingerprint();
+  const check = await api('/api/fingerprint', browser);
+  if (!check.ok) { alert('浏览器指纹采集失败：' + (check.error || '未知错误')); return; }
+  const r = await api('/api/start', {
+    config_text: text,
+    interval: parseInt($('interval').value || '500', 10),
+    time_start: combinedTimeStart(),
+    multi_account: $('multi').checked,
+    browser: browser
+  });
+  if (!r.ok) alert(r.error || '启动失败');
+  refreshStatus();
+};
+
+$('stopBtn').onclick = () => api('/api/stop', {});
+$('monitorStart').onclick = async () => {
+  const text = $('configText').value.trim();
+  if (!text) { alert('先填入抢票配置 JSON'); return; }
+  const r = await api('/api/monitor/start', {
+    config_text: text,
+    interval: parseInt($('monitorInterval').value || '3000', 10),
+    auto_buy: $('monitorAuto').checked
+  });
+  if (!r.ok) alert(r.error || '启动监控失败');
+  refreshStatus();
+};
+$('monitorStop').onclick = () => api('/api/monitor/stop', {});
+$('refreshBtn').onclick = refreshStatus;
+
+let purchaseContext = null;
+
+function renderProject(ctx) {
+  purchaseContext = ctx;
+  $('projectInfo').textContent = (ctx.project_name || '') + (ctx.project_id ? ' · ' + ctx.project_id : '');
+  const tickets = ctx.ticket_options || [];
+  const rows = tickets.map((t, i) => {
+    const raw = t.display || ('票档 ' + t.id);
+    const text = raw.replace(/￥\s*\d+(?:\.\d+)?/, '').replace(/\s*-\s*-\s*/g, ' - ').trim();
+    const priceText = typeof t.price === 'number' ? ('¥' + (t.price / 100).toFixed(2)) : '';
+    const unavailable = /售罄/.test(raw);
+    return '<label style="display:block;margin:6px 0;opacity:' + (unavailable ? '0.45' : '1') + '">' +
+      '<input type="radio" name="ticket" value="' + i + '" style="width:auto"' + (unavailable ? ' disabled' : '') + '> ' +
+      text + (priceText ? ' · ' + priceText : '') + ' <span class="muted">sku ' + t.id + '</span></label>';
+  }).join('');
+  $('tickets').innerHTML = '<div class="muted">票档（仅「售罄」不可选）</div><div class="ticket-list">' + rows + '</div>';
+  const firstAvailable = tickets.findIndex(t => !/售罄/.test(t.display || ''));
+  if (firstAvailable >= 0) {
+    const el = document.querySelector('input[name=ticket][value="' + firstAvailable + '"]');
+    if (el) el.checked = true;
+  }
+  const buyers = ctx.buyers || [];
+  $('buyers').innerHTML = '<div class="muted">购票人</div><div class="ticket-list">' + buyers.map((b, i) =>
+    '<label style="display:block;margin:6px 0"><input type="checkbox" class="buyer" value="' + i + '" style="width:auto"> ' +
+    (b.name || '') + ' <span class="muted">' + (b.tel || '') + '</span></label>').join('') + '</div>';
+  const addrs = ctx.addresses || [];
+  $('addr').innerHTML = '<div class="muted">地址</div><div class="ticket-list">' + addrs.map((a, i) =>
+    '<label style="display:block;margin:6px 0"><input type="radio" name="addr" value="' + i + '" style="width:auto"> ' +
+    (a.name || '') + ' ' + (a.prov || '') + (a.city || '') + (a.area || '') + (a.addr || '') + '</label>').join('') + '</div>';
+}
+
+async function pullProject(value) {
+  const project = (value !== undefined ? value : $('project').value).trim();
+  if (!project) { alert('填项目 ID 或链接'); return; }
+  $('projectInfo').textContent = '解析并拉取中…';
+  const r = await api('/api/project', {project});
+  if (!r.ok) { $('projectInfo').textContent = r.error || '失败'; return; }
+  if (r.project_id) $('project').value = r.project_id;
+  renderProject(r.context);
+}
+$('pullBtn').onclick = () => pullProject();
+
+$('searchBtn').onclick = async () => {
+  const keyword = $('keyword').value.trim();
+  if (!keyword) { alert('输入关键词'); return; }
+  $('searchResults').textContent = '搜索中…';
+  const r = await api('/api/search', {keyword});
+  if (!r.ok) { $('searchResults').textContent = r.error || '搜索失败'; return; }
+  const items = r.items || [];
+  if (!items.length) { $('searchResults').textContent = '没有结果'; return; }
+  $('searchResults').innerHTML = items.map(it =>
+    '<div class="result" data-id="' + (it.id || '') + '" style="padding:8px 0;border-bottom:1px solid #262626">' +
+    '<div>' + it.title + '</div>' +
+    '<div class="muted">' + (it.city || '') + ' · ' + (it.venue || '') + ' · ' + (it.time || '') + ' · ID ' + (it.id || '?') + '</div></div>').join('');
+  document.querySelectorAll('.result').forEach(el => {
+    el.onclick = () => { if (el.dataset.id) pullProject(el.dataset.id); };
+  });
+};
+
+$('buildBtn').onclick = async () => {
+  if (!purchaseContext) { $('buildMsg').textContent = '请先拉取票档'; return; }
+  const ticketEl = document.querySelector('input[name=ticket]:checked');
+  const addrEl = document.querySelector('input[name=addr]:checked');
+  const buyerEls = Array.from(document.querySelectorAll('input.buyer:checked'));
+  if (!ticketEl) { $('buildMsg').textContent = '请选择一个票档'; return; }
+  if (!buyerEls.length) { $('buildMsg').textContent = '请至少选择一个购票人'; return; }
+  if (!addrEl) { $('buildMsg').textContent = '请选择一个地址'; return; }
+  const firstBuyer = (purchaseContext.buyers || [])[parseInt(buyerEls[0].value, 10)] || {};
+  $('buildMsg').textContent = '生成中…';
+  const r = await api('/api/build', {context: purchaseContext, phone: $('phoneInput').value.trim(), selection: {
+    ticket_index: parseInt(ticketEl.value, 10),
+    buyer_indices: buyerEls.map(e => parseInt(e.value, 10)),
+    address_index: parseInt(addrEl.value, 10),
+    buyer: firstBuyer.name || '',
+    phone: $('phoneInput').value.trim()
+  }});
+  if (!r.ok) { $('buildMsg').innerHTML = '<span class="err">' + (r.error || '生成失败') + '</span>'; return; }
+  $('configText').value = JSON.stringify(r.config, null, 2);
+  $('buildMsg').innerHTML = '<span class="ok">配置已生成，已填入下方 JSON</span>';
+};
+
+setInterval(refreshStatus, 2000);
+setInterval(refreshLogs, 1000);
+refreshStatus(); refreshLogs(); refreshPresets();
 </script>
 </body>
 </html>

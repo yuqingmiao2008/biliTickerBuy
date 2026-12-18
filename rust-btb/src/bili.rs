@@ -239,6 +239,17 @@ impl BiliClient {
         self.send_json(self.build(Method::GET, &url)).await
     }
 
+    pub async fn search(&self, keyword: &str, page: u32, pagesize: u32) -> Result<Value, String> {
+        let url = format!(
+            "{}/api/ticket/search/list?keyword={}&page={}&pagesize={}",
+            self.endpoints.show,
+            urlencode(keyword),
+            page,
+            pagesize
+        );
+        self.send_json(self.build(Method::GET, &url)).await
+    }
+
     pub async fn buyer_list(&self, project_id: u64) -> Result<Vec<Value>, String> {
         let url = format!(
             "{}/api/ticket/buyer/list?is_default&projectId={}",
