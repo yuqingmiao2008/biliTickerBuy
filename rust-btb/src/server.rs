@@ -437,7 +437,10 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "accounts": snap.accounts.iter().map(|a| serde_json::json!({"name": a.name, "uid": a.uid})).collect::<Vec<_>>(),
         "phone": "",
         "running": s.running,
-        "stage": s.stage,
+        "stage": match s.stage.as_str() {
+            "idle" => "空闲", "waiting" => "等待开抢", "prepare" => "订单准备", "create" => "创建订单",
+            "success" => "已完成", "failed" => "失败", "stopped" => "已停止", other => other,
+        },
         "order_id": s.order_id,
         "finished": finished,
         "payment_url": s.payment_url,

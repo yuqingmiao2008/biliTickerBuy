@@ -139,9 +139,11 @@ impl BuyEngine {
 
     /// 更新某个账号的运行状态，并把多账号状态聚合成一份给 UI
     pub fn set_run(&self, key: &str, stage: &str, message: String, errno: Option<i64>, attempts: u32, order_id: Option<String>, ptoken: Option<String>) {
+        let mut changed = true;
         {
             let mut runs = self.runs.write();
             let e = runs.entry(key.to_string()).or_default();
+            changed = e.stage != stage || e.message != message;
             e.stage = stage.to_string();
             e.message = message.clone();
             e.errno = errno;
@@ -162,12 +164,14 @@ impl BuyEngine {
             e.running = !matches!(stage, "success" | "failed" | "stopped");
             e.updated_ms = crate::ntp::system_now_ms() as i64;
         }
-        let line = if message.is_empty() {
-            format!("[{key}] [{stage}] #{attempts}")
-        } else {
-            format!("[{key}] [{stage}] #{attempts} {message}")
-        };
-        self.logs.push(line);
+        if changed {
+            let line = if message.is_empty() {
+                format!("[{key}] [{stage}] #{attempts}")
+            } else {
+                format!("[{key}] [{stage}] #{attempts} {message}")
+            };
+            self.logs.push(line);
+        }
         self.recompute();
     }
 
