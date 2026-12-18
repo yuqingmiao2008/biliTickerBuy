@@ -16,6 +16,7 @@ use crate::bili::{merge_cookies, BiliClient, Endpoints};
 use crate::buy::{run_buy, BuyEngine, BuyStatus, BuyTask};
 use crate::notify::{build_http_client, send_test_notifications, NotifyResult};
 use crate::ntp::{NtpSample, TimeEngine};
+use crate::ctoken::{CTokenRuntime, WindowState};
 use crate::site::{build_config, build_context, parse_local_time_ms, MonitorState};
 use crate::storage::{Account, LocalStore, StoreData};
 use std::sync::atomic::Ordering;
@@ -410,6 +411,12 @@ fn task_from_config(cfg: &Value, interval_ms: u64, start_at_ms: i64) -> Result<B
         start_at_ms,
         retry_limit: 200,
         interval_ms: interval_ms.max(10),
+        browser_state: None,
+        touchend: 0,
+        visibilitychange: 0,
+        device_pixel_ratio: 1.0,
+        history_length: 2,
+        user_agent_length: None,
     })
 }
 
@@ -433,7 +440,7 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "stage": s.stage,
         "order_id": s.order_id,
         "finished": finished,
-        "payment_url": Value::Null,
+        "payment_url": s.payment_url,
         "monitor": {
             "running": state.monitor.running.load(Ordering::SeqCst),
             "hits": state.monitor.hits.load(Ordering::SeqCst),
@@ -480,8 +487,41 @@ async fn api_login_poll(State(state): State<AppState>, Json(p): Json<PollPayload
     }
 }
 
-async fn api_fingerprint(Json(_b): Json<Value>) -> Json<Value> {
-    Json(serde_json::json!({ "ok": true }))
+fn apply_browser(task: &mut BuyTask, browser: Option<&Value>) {
+    if let Some(b) = browser {
+        if let Some(ws) = b.get("state") {
+            if let Ok(w) = serde_json::from_value::<WindowState>(ws.clone()) {
+                task.browser_state = Some(w);
+            }
+        }
+        task.touchend = b.get("touchend").and_then(|v| v.as_i64()).unwrap_or(0);
+        task.visibilitychange = b.get("visibilitychange").and_then(|v| v.as_i64()).unwrap_or(0);
+        task.device_pixel_ratio = b.get("device_pixel_ratio").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        task.history_length = b.get("history_length").and_then(|v| v.as_i64()).unwrap_or(2);
+        task.user_agent_length = b.get("user_agent_length").and_then(|v| v.as_i64());
+    }
+}
+
+async fn api_fingerprint(Json(b): Json<Value>) -> Json<Value> {
+    let state = b.get("state").cloned().unwrap_or(Value::Null);
+    let ws: WindowState = match serde_json::from_value(state.clone()) {
+        Ok(w) => w,
+        Err(e) => return Json(serde_json::json!({ "ok": false, "error": format!("浏览器指纹字段不完整：{e}") })),
+    };
+    let now = crate::ntp::system_now_ms() as i64;
+    let rt = CTokenRuntime::init(
+        &ws,
+        b.get("history_length").and_then(|v| v.as_i64()).unwrap_or(2),
+        b.get("user_agent_length").and_then(|v| v.as_i64()).unwrap_or(140),
+        b.get("href_length").and_then(|v| v.as_i64()).unwrap_or(76),
+        b.get("device_pixel_ratio").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        now,
+        b.get("touchend").and_then(|v| v.as_i64()).unwrap_or(0),
+        b.get("visibilitychange").and_then(|v| v.as_i64()).unwrap_or(0),
+        now,
+    );
+    let ctoken = rt.prepare_ctoken(now);
+    Json(serde_json::json!({ "ok": true, "ctoken": ctoken, "length": ctoken.len(), "state": state }))
 }
 
 async fn api_project(State(state): State<AppState>, Json(body): Json<Value>) -> Json<Value> {
@@ -571,10 +611,11 @@ async fn api_start(State(state): State<AppState>, Json(body): Json<Value>) -> Js
         .filter(|s| !s.trim().is_empty())
         .and_then(parse_local_time_ms)
         .unwrap_or(0);
-    let task = match task_from_config(&cfg, interval, start_at) {
+    let mut task = match task_from_config(&cfg, interval, start_at) {
         Ok(t) => t,
         Err(e) => return Json(serde_json::json!({ "ok": false, "error": e })),
     };
+    apply_browser(&mut task, body.get("browser"));
     let multi = body.get("multi_account").and_then(|v| v.as_bool()).unwrap_or(false);
     let accounts = state.store.snapshot().accounts;
     if multi && accounts.len() > 1 {

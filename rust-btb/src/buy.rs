@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bili::{errno_of, msg_of, BiliClient};
+use crate::ctoken::{generate_browser_window_state, CTokenRuntime, WindowState};
 use crate::site::LogBuffer;
 use crate::ntp::TimeEngine;
 
@@ -43,6 +44,23 @@ pub struct BuyTask {
     pub retry_limit: u32,
     #[serde(default = "default_interval")]
     pub interval_ms: u64,
+    /// WebView 真实窗口指纹与触摸/可见性计数（ctoken 用）
+    #[serde(default)]
+    pub browser_state: Option<WindowState>,
+    #[serde(default)]
+    pub touchend: i64,
+    #[serde(default)]
+    pub visibilitychange: i64,
+    #[serde(default = "default_dpr")]
+    pub device_pixel_ratio: f64,
+    #[serde(default)]
+    pub history_length: i64,
+    #[serde(default)]
+    pub user_agent_length: Option<i64>,
+}
+
+fn default_dpr() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -55,6 +73,8 @@ pub struct BuyStatus {
     pub errno: Option<i64>,
     pub order_id: Option<String>,
     pub ptoken: Option<String>,
+    #[serde(default)]
+    pub payment_url: Option<String>,
     pub updated_ms: i64,
 }
 
@@ -127,6 +147,13 @@ impl BuyEngine {
             e.errno = errno;
             e.attempts = attempts;
             if order_id.is_some() {
+                if e.payment_url.is_none() {
+                    if let Some(oid) = order_id.as_ref() {
+                        e.payment_url = Some(format!(
+                            "https://show.bilibili.com/platform/orderDetail.html?order_id={oid}"
+                        ));
+                    }
+                }
                 e.order_id = order_id;
             }
             if ptoken.is_some() {
@@ -175,6 +202,9 @@ impl BuyEngine {
             agg.attempts = agg.attempts.max(s.attempts);
             if agg.order_id.is_none() {
                 agg.order_id = s.order_id.clone();
+            }
+            if agg.payment_url.is_none() {
+                agg.payment_url = s.payment_url.clone();
             }
             if agg.errno.is_none() {
                 agg.errno = s.errno;
@@ -295,6 +325,16 @@ pub async fn run_buy_for(
         v => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
     };
 
+    // ctoken 运行态所需的浏览器窗口指纹
+    let ws = task.browser_state.clone().unwrap_or_else(generate_browser_window_state);
+    let dpr = if task.device_pixel_ratio > 0.0 { task.device_pixel_ratio } else { 1.0 };
+    let href_len = format!(
+        "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id={}",
+        task.project_id
+    )
+    .len() as i64;
+    let ua_len = task.user_agent_length.unwrap_or_else(|| crate::bili::UA.len() as i64);
+
     // 等待开抢时刻
     if task.start_at_ms > 0 {
         loop {
@@ -325,8 +365,14 @@ pub async fn run_buy_for(
             return BuyOutcome { ok: false, errno: last_errno, message: "stopped".into(), order_id: None, attempts: attempt - 1 };
         }
 
-        // 1) prepare
+        // 1) prepare（带本次尝试的 ctoken）
         engine.set_run(run_id, "prepare", "订单准备".into(), None, attempt, None, None);
+        let tct = time.now_ms() as i64;
+        let ticket_state = CTokenRuntime::init(
+            &ws, task.history_length.max(2), ua_len, href_len, dpr, tct,
+            task.touchend, task.visibilitychange, tct,
+        );
+        let prep_token = ticket_state.prepare_ctoken(tct);
         let prepare_payload = json!({
             "count": task.count,
             "screen_id": task.screen_id,
@@ -336,7 +382,7 @@ pub async fn run_buy_for(
             "buyer_info": buyer_arr,
             "ignoreRequestLimit": true,
             "ticket_agent": "",
-            "token": "",
+            "token": prep_token,
             "newRisk": true,
             "requestSource": "neul-next",
         });
@@ -401,6 +447,7 @@ pub async fn run_buy_for(
             "newRisk": true,
             "requestSource": "neul-next",
             "ptoken": ptoken,
+            "ctoken": ticket_state.create_ctoken(time.now_ms() as i64),
             "orderCreateUrl": "https://show.bilibili.com/api/ticket/order/createV2",
         });
 

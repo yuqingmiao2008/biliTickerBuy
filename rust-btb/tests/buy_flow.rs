@@ -47,7 +47,10 @@ async fn mock_buyers() -> Json<Value> {
     Json(json!({ "errno": 0, "data": { "list": [ { "id": 11, "name": "张三" } ] } }))
 }
 
-async fn mock_prepare() -> Json<Value> {
+async fn mock_prepare(Json(body): Json<Value>) -> Json<Value> {
+    // prepare 的 token 现在应是 ctoken（44 字节 base64，解码 32 字节）
+    let tok = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    assert_eq!(btb_core::ctoken::base64_decode(tok).len(), 32, "prepare token 应是 ctoken: {tok}");
     Json(json!({ "errno": 0, "data": { "token": "ordertoken", "ptoken": "abc==" } }))
 }
 
@@ -57,6 +60,8 @@ async fn mock_create(State(st): State<Arc<MockState>>, Json(body): Json<Value>) 
     assert_eq!(body.get("token").and_then(|v| v.as_str()), Some("ordertoken"));
     assert_eq!(body.get("ptoken").and_then(|v| v.as_str()), Some("abc"));
     assert!(body.get("buyer_info").and_then(|v| v.as_str()).unwrap_or("").contains("张三"));
+    let ct = body.get("ctoken").and_then(|v| v.as_str()).unwrap_or("");
+    assert_eq!(btb_core::ctoken::base64_decode(ct).len(), 32, "createV2 应带 ctoken: {ct}");
     let n = st.creates.fetch_add(1, Ordering::SeqCst);
     if st.create_mode == "terminal" {
         return Json(json!({ "errno": 100048, "msg": "有尚未完成订单" }));
@@ -115,6 +120,12 @@ fn task_for() -> BuyTask {
         start_at_ms: 0,
         retry_limit: 5,
         interval_ms: 10,
+        browser_state: None,
+        touchend: 0,
+        visibilitychange: 0,
+        device_pixel_ratio: 1.0,
+        history_length: 2,
+        user_agent_length: None,
     }
 }
 
