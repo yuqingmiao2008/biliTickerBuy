@@ -396,6 +396,21 @@ fn resolve_project_input(text: &str) -> Result<(u64, String), String> {
 }
 
 fn task_from_config(cfg: &Value, interval_ms: u64, start_at_ms: i64) -> Result<BuyTask, String> {
+    let mut extra = serde_json::Map::new();
+    if let Some(obj) = cfg.as_object() {
+        for (k, v) in obj {
+            if matches!(
+                k.as_str(),
+                "project_id" | "screen_id" | "sku_id" | "count" | "order_type" | "pay_money"
+                    | "buyer_info" | "deliver_info" | "start_at_ms" | "retry_limit" | "interval_ms"
+                    | "browser_state" | "touchend" | "visibilitychange" | "device_pixel_ratio"
+                    | "history_length" | "user_agent_length"
+            ) {
+                continue;
+            }
+            extra.insert(k.clone(), v.clone());
+        }
+    }
     let project_id = cfg.get("project_id").and_then(|v| v.as_u64()).ok_or("配置缺少 project_id")?;
     let screen_id = cfg.get("screen_id").and_then(|v| v.as_u64()).ok_or("配置缺少 screen_id")?;
     let sku_id = cfg.get("sku_id").and_then(|v| v.as_u64()).ok_or("配置缺少 sku_id")?;
@@ -417,6 +432,7 @@ fn task_from_config(cfg: &Value, interval_ms: u64, start_at_ms: i64) -> Result<B
         device_pixel_ratio: 1.0,
         history_length: 2,
         user_agent_length: None,
+        extra,
     })
 }
 

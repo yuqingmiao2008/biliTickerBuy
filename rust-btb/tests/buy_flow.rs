@@ -60,6 +60,9 @@ async fn mock_create(State(st): State<Arc<MockState>>, Json(body): Json<Value>) 
     assert_eq!(body.get("token").and_then(|v| v.as_str()), Some("ordertoken"));
     assert_eq!(body.get("ptoken").and_then(|v| v.as_str()), Some("abc"));
     assert!(body.get("buyer_info").and_then(|v| v.as_str()).unwrap_or("").contains("张三"));
+    assert_eq!(body.get("buyer").and_then(|v| v.as_str()), Some("张三"), "createV2 必须带联系人姓名");
+    assert_eq!(body.get("tel").and_then(|v| v.as_str()), Some("13800000000"), "createV2 必须带手机号");
+    assert!(body.get("detail").is_none(), "detail 不应透传");
     let ct = body.get("ctoken").and_then(|v| v.as_str()).unwrap_or("");
     assert_eq!(btb_core::ctoken::base64_decode(ct).len(), 32, "createV2 应带 ctoken: {ct}");
     let n = st.creates.fetch_add(1, Ordering::SeqCst);
@@ -126,6 +129,14 @@ fn task_for() -> BuyTask {
         device_pixel_ratio: 1.0,
         history_length: 2,
         user_agent_length: None,
+        extra: {
+            let mut m = serde_json::Map::new();
+            m.insert("buyer".into(), json!("张三"));
+            m.insert("tel".into(), json!("13800000000"));
+            m.insert("phone".into(), json!("13800000000"));
+            m.insert("detail".into(), json!("should-not-pass"));
+            m
+        },
     }
 }
 

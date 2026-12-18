@@ -57,6 +57,9 @@ pub struct BuyTask {
     pub history_length: i64,
     #[serde(default)]
     pub user_agent_length: Option<i64>,
+    /// 配置里的其余字段（buyer / tel / phone / is_hot_project / cookies …）原样透传给 createV2
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 fn default_dpr() -> f64 {
@@ -436,7 +439,7 @@ pub async fn run_buy_for(
         // 2) createV2
         engine.set_run(run_id, "create", "创建订单".into(), None, attempt, None, Some(ptoken.clone()));
         let now_ms = time.now_ms_i64();
-        let create_payload = json!({
+        let mut create_payload = json!({
             "project_id": task.project_id,
             "screen_id": task.screen_id,
             "sku_id": task.sku_id,
@@ -454,6 +457,15 @@ pub async fn run_buy_for(
             "ctoken": ticket_state.create_ctoken(time.now_ms() as i64),
             "orderCreateUrl": "https://show.bilibili.com/api/ticket/order/createV2",
         });
+        // 联系人姓名 / 手机号等原始配置字段：createV2 需要它们（209001 就是缺 buyer/tel）
+        if let Some(obj) = create_payload.as_object_mut() {
+            for (k, v) in task.extra.iter() {
+                if k == "detail" || k == "sale_start" || k == "username" || k == "start_at_ms" || k == "browser_state" {
+                    continue;
+                }
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
 
         let created = match client.create_order(task.project_id, &ptoken, &create_payload).await {
             Ok(v) => v,
