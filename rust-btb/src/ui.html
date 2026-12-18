@@ -128,6 +128,7 @@
 
   <div class="tabs">
     <div class="tab active" onclick="switchTab('clock', this)">国内授时</div>
+    <div class="tab" onclick="switchTab('buy', this)">抢票</div>
     <div class="tab" onclick="switchTab('notify', this)">推送配置</div>
     <div class="tab" onclick="switchTab('system', this)">运行状态</div>
   </div>
@@ -155,6 +156,37 @@
       <button onclick="saveNotify()">保存配置</button>
       <button class="secondary" onclick="testNotify()">发送测试通知</button>
       <pre id="notifyLog">等待操作...</pre>
+    </div>
+  </div>
+
+  <div id="panel-buy" class="panel">
+    <div class="card">
+      <h2>扫码登录</h2>
+      <div class="kv"><span class="muted">登录状态</span><span class="mono" id="loginState">检测中...</span></div>
+      <button onclick="startLogin()">获取登录二维码</button>
+      <div id="qrBox" style="margin-top:10px"></div>
+      <pre id="loginLog">等待操作...</pre>
+    </div>
+    <div class="card">
+      <h2>项目 / 场次</h2>
+      <label>project_id</label>
+      <input id="projectId" placeholder="例如 1001234">
+      <button onclick="loadProject()">查询项目</button>
+      <button class="secondary" onclick="loadBuyers()">读取实名购票人</button>
+      <pre id="projectLog">--</pre>
+    </div>
+    <div class="card">
+      <h2>自动购票</h2>
+      <label>screen_id（场次）</label><input id="screenId">
+      <label>sku_id（票档）</label><input id="skuId">
+      <label>单价（分）</label><input id="payMoney" value="0">
+      <label>数量</label><input id="count" value="1">
+      <label>开抢时间（留空立即开始，格式 2026-12-20 12:00:00）</label><input id="startAt">
+      <label>购票人 buyer_info（JSON 数组）</label>
+      <input id="buyerInfo" placeholder='[{"id":1,"name":"张三"}]'>
+      <button onclick="startBuy()">开始抢票</button>
+      <button class="secondary" onclick="stopBuy()">停止</button>
+      <pre id="buyLog">--</pre>
     </div>
   </div>
 
@@ -237,6 +269,114 @@ async function testNotify() {
   const res = await fetch('/api/notify/test', { method: 'POST' }).then(r => r.json());
   document.getElementById('notifyLog').textContent = JSON.stringify(res, null, 2);
 }
+
+// ---------------- 抢票 ----------------
+let qrKey = null, qrTimer = null;
+
+async function refreshLogin() {
+  try {
+    const r = await fetch('/api/login/status').then(r => r.json());
+    document.getElementById('loginState').textContent = r.logged_in
+      ? `已登录：${r.uname || r.mid}` : (r.has_cookie ? 'Cookie 已失效' : '未登录');
+  } catch (e) { /* ignore */ }
+}
+
+async function startLogin() {
+  document.getElementById('loginLog').textContent = '正在获取二维码...';
+  const r = await fetch('/api/login/qr', { method: 'POST' }).then(r => r.json());
+  if (!r.ok) { document.getElementById('loginLog').textContent = '失败：' + r.error; return; }
+  qrKey = r.qrcode_key;
+  document.getElementById('qrBox').innerHTML = r.svg || ('<a href="' + r.url + '">打开登录链接</a>');
+  document.getElementById('loginLog').textContent = '请用 B 站 App 扫码';
+  clearTimeout(qrTimer);
+  pollLogin();
+}
+
+async function pollLogin() {
+  if (!qrKey) return;
+  try {
+    const r = await fetch('/api/login/qr/poll?key=' + encodeURIComponent(qrKey)).then(r => r.json());
+    if (r.logged_in) {
+      document.getElementById('loginLog').textContent = `登录成功：${r.uname || ''}`;
+      document.getElementById('qrBox').innerHTML = '';
+      refreshLogin();
+      return;
+    }
+    document.getElementById('loginLog').textContent = `${r.message || '等待扫码'} (state=${r.state})`;
+    if (r.state !== 86038) qrTimer = setTimeout(pollLogin, 1500);
+  } catch (e) {
+    qrTimer = setTimeout(pollLogin, 2000);
+  }
+}
+
+async function loadProject() {
+  const pid = parseInt(document.getElementById('projectId').value || '0', 10);
+  if (!pid) return;
+  document.getElementById('projectLog').textContent = '查询中...';
+  const r = await fetch('/api/project/detail', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project_id: pid })
+  }).then(r => r.json());
+  if (!r.ok) { document.getElementById('projectLog').textContent = '失败：' + r.error; return; }
+  const d = r.data || {};
+  const screens = (d.screen_list || d.screens || []).map(s => ({
+    id: s.id || s.screen_id, name: s.name || s.screen_name, skus: (s.ticket_list || s.skus || []).map(t => ({ id: t.id, desc: t.desc || t.name, price: t.price }))
+  }));
+  document.getElementById('projectLog').textContent = JSON.stringify({ id: d.id, name: d.name, screens }, null, 2);
+}
+
+async function loadBuyers() {
+  const pid = parseInt(document.getElementById('projectId').value || '0', 10);
+  if (!pid) return;
+  const r = await fetch('/api/buyers?project_id=' + pid).then(r => r.json());
+  document.getElementById('projectLog').textContent = JSON.stringify(r, null, 2);
+  if (r.ok && r.buyers && r.buyers.length) {
+    document.getElementById('buyerInfo').value = JSON.stringify(r.buyers.map(b => ({ id: b.id, name: b.name, id_card: b.id_card || '' })));
+  }
+}
+
+function parseStartAt() {
+  const v = (document.getElementById('startAt').value || '').trim();
+  if (!v) return 0;
+  const t = Date.parse(v.replace(' ', 'T'));
+  return isNaN(t) ? 0 : t;
+}
+
+async function startBuy() {
+  let buyer = [];
+  try { buyer = JSON.parse(document.getElementById('buyerInfo').value || '[]'); } catch (e) { buyer = []; }
+  const task = {
+    project_id: parseInt(document.getElementById('projectId').value || '0', 10),
+    screen_id: parseInt(document.getElementById('screenId').value || '0', 10),
+    sku_id: parseInt(document.getElementById('skuId').value || '0', 10),
+    pay_money: parseInt(document.getElementById('payMoney').value || '0', 10),
+    count: parseInt(document.getElementById('count').value || '1', 10),
+    buyer_info: buyer,
+    start_at_ms: parseStartAt()
+  };
+  const r = await fetch('/api/buy/start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(task)
+  }).then(r => r.json());
+  document.getElementById('buyLog').textContent = JSON.stringify(r, null, 2);
+  refreshBuy();
+}
+
+async function stopBuy() {
+  await fetch('/api/buy/stop', { method: 'POST' });
+  refreshBuy();
+}
+
+async function refreshBuy() {
+  try {
+    const s = await fetch('/api/buy/status').then(r => r.json());
+    document.getElementById('buyLog').textContent =
+      `阶段：${s.stage || 'idle'}\n次数：${s.attempts || 0}\n错误码：${s.errno ?? '-'}\n订单：${s.order_id || '-'}\n消息：${s.message || ''}`;
+  } catch (e) { /* ignore */ }
+}
+
+refreshLogin();
+refreshBuy();
+setInterval(refreshBuy, 1000);
 
 loadState();
 </script>

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::bili::{merge_cookies, BiliClient, Endpoints};
+use crate::buy::{run_buy, BuyEngine, BuyStatus, BuyTask};
 use crate::notify::{build_http_client, send_test_notifications, NotifyResult};
 use crate::ntp::{NtpSample, TimeEngine};
-use crate::storage::{LocalStore, StoreData};
+use crate::storage::{Account, LocalStore, StoreData};
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -22,6 +24,8 @@ pub struct AppState {
     pub time: TimeEngine,
     pub store: Arc<LocalStore>,
     pub http: Client,
+    pub bili: Arc<BiliClient>,
+    pub buy: Arc<BuyEngine>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +40,21 @@ struct NotifyConfigPayload {
     bark_url: String,
     serverchan_key: String,
     pushplus_token: String,
+}
+
+#[derive(Deserialize)]
+struct QrPollQuery {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectPayload {
+    project_id: u64,
+}
+
+#[derive(Deserialize)]
+struct BuyersQuery {
+    project_id: u64,
 }
 
 pub struct ServerHandle {
@@ -63,13 +82,24 @@ pub async fn start_local_server(
     let store = Arc::new(LocalStore::open(&data_dir));
     let http = build_http_client()?;
 
+    // 默认使用当前激活账号的 cookie
+    let snap = store.snapshot();
+    let cookie = snap
+        .accounts
+        .iter()
+        .find(|a| Some(&a.uid) == snap.active_uid.as_ref())
+        .map(|a| a.cookie_str.clone())
+        .unwrap_or_default();
+    let bili = Arc::new(BiliClient::new(Endpoints::from_env(), cookie));
+    let buy = Arc::new(BuyEngine::new());
+
     // Kick off non-blocking Mainland China NTP sync in background.
     let time_bg = time.clone();
     tokio::spawn(async move {
         let _ = time_bg.sync_mainland().await;
     });
 
-    let state = AppState { time, store, http };
+    let state = AppState { time, store, http, bili, buy };
 
     let app = Router::new()
         .route("/", get(serve_ui))
@@ -79,6 +109,14 @@ pub async fn start_local_server(
         .route("/api/config", get(api_get_config))
         .route("/api/config/notify", post(api_save_notify))
         .route("/api/notify/test", post(api_test_notify))
+        .route("/api/login/status", get(api_login_status))
+        .route("/api/login/qr", post(api_login_qr))
+        .route("/api/login/qr/poll", get(api_login_qr_poll))
+        .route("/api/project/detail", post(api_project_detail))
+        .route("/api/buyers", get(api_buyers))
+        .route("/api/buy/start", post(api_buy_start))
+        .route("/api/buy/stop", post(api_buy_stop))
+        .route("/api/buy/status", get(api_buy_status))
         .with_state(state);
 
     let listener = TcpListener::bind(bind_addr)
@@ -156,4 +194,123 @@ async fn api_test_notify(State(state): State<AppState>) -> Json<Vec<NotifyResult
     )
     .await;
     Json(results)
+}
+
+// ---------------- 登录 ----------------
+
+async fn api_login_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let has_cookie = !state.bili.cookie().is_empty();
+    match state.bili.nav().await {
+        Ok(nav) => Json(serde_json::json!({
+            "ok": true, "logged_in": nav.logged_in, "uname": nav.uname, "mid": nav.mid, "has_cookie": has_cookie,
+        })),
+        Err(e) => Json(serde_json::json!({
+            "ok": false, "logged_in": false, "error": e, "has_cookie": has_cookie,
+        })),
+    }
+}
+
+async fn api_login_qr(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match state.bili.qr_generate().await {
+        Ok((url, key)) => {
+            let svg = qrcode::QrCode::new(url.as_bytes())
+                .map(|c| {
+                    c.render::<qrcode::render::svg::Color>()
+                        .min_dimensions(240, 240)
+                        .quiet_zone(true)
+                        .build()
+                })
+                .unwrap_or_default();
+            Json(serde_json::json!({ "ok": true, "url": url, "qrcode_key": key, "svg": svg }))
+        }
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_login_qr_poll(
+    State(state): State<AppState>,
+    Query(q): Query<QrPollQuery>,
+) -> Json<serde_json::Value> {
+    match state.bili.qr_poll(&q.key).await {
+        Ok(poll) => {
+            if poll.code == 0 && poll.state == 0 {
+                let merged = merge_cookies(&state.bili.cookie(), &poll.cookies);
+                state.bili.set_cookie(merged.clone());
+                let uid = state
+                    .bili
+                    .cookie_of("DedeUserID")
+                    .unwrap_or_else(|| "0".to_string());
+                let uname = state.bili.nav().await.map(|n| n.uname).unwrap_or_default();
+                state.store.upsert_account(Account {
+                    uid: uid.clone(),
+                    name: if uname.is_empty() { format!("uid {uid}") } else { uname.clone() },
+                    cookie_str: merged,
+                    level: 0,
+                });
+                state.store.set_active_uid(uid.clone());
+                Json(serde_json::json!({
+                    "ok": true, "state": 0, "message": "登录成功", "logged_in": true, "uname": uname, "uid": uid,
+                }))
+            } else {
+                Json(serde_json::json!({
+                    "ok": true, "state": poll.state, "message": poll.message, "logged_in": false,
+                }))
+            }
+        }
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+// ---------------- 项目 / 购票 ----------------
+
+async fn api_project_detail(
+    State(state): State<AppState>,
+    Json(payload): Json<ProjectPayload>,
+) -> Json<serde_json::Value> {
+    match state.bili.project_detail(payload.project_id).await {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v.get("data").cloned().unwrap_or(v) })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_buyers(
+    State(state): State<AppState>,
+    Query(q): Query<BuyersQuery>,
+) -> Json<serde_json::Value> {
+    match state.bili.buyer_list(q.project_id).await {
+        Ok(list) => Json(serde_json::json!({ "ok": true, "buyers": list })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_buy_start(
+    State(state): State<AppState>,
+    Json(task): Json<BuyTask>,
+) -> Json<serde_json::Value> {
+    if task.project_id == 0 || task.sku_id == 0 {
+        return Json(serde_json::json!({ "ok": false, "error": "project_id / sku_id 必填" }));
+    }
+    if state.bili.cookie().is_empty() {
+        return Json(serde_json::json!({ "ok": false, "error": "尚未登录，请先扫码登录" }));
+    }
+    if state.buy.snapshot().running {
+        return Json(serde_json::json!({ "ok": false, "error": "已有一个抢票任务在运行" }));
+    }
+    state.buy.reset();
+    let client = state.bili.clone();
+    let time = state.time.clone();
+    let engine = state.buy.clone();
+    tokio::spawn(async move {
+        let _ = run_buy(client, time, task, engine).await;
+    });
+    Json(serde_json::json!({ "ok": true, "started": true }))
+}
+
+async fn api_buy_stop(State(state): State<AppState>) -> Json<serde_json::Value> {
+    state.buy.stop();
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn api_buy_status(State(state): State<AppState>) -> Json<BuyStatus> {
+    Json(state.buy.snapshot())
 }

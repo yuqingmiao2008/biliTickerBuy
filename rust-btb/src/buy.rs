@@ -1,0 +1,356 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::bili::{errno_of, msg_of, BiliClient};
+use crate::ntp::TimeEngine;
+
+fn default_count() -> u32 {
+    1
+}
+fn default_retry() -> u32 {
+    200
+}
+fn default_interval() -> u64 {
+    120
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuyTask {
+    pub project_id: u64,
+    pub screen_id: u64,
+    pub sku_id: u64,
+    #[serde(default = "default_count")]
+    pub count: u32,
+    #[serde(default)]
+    pub order_type: u32,
+    #[serde(default)]
+    pub pay_money: i64,
+    #[serde(default)]
+    pub buyer_info: Value,
+    #[serde(default)]
+    pub deliver_info: Value,
+    /// 开抢的 Unix 毫秒时间；0 表示立即开始
+    #[serde(default)]
+    pub start_at_ms: i64,
+    #[serde(default = "default_retry")]
+    pub retry_limit: u32,
+    #[serde(default = "default_interval")]
+    pub interval_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct BuyStatus {
+    pub running: bool,
+    /// idle | waiting | prepare | create | success | failed | stopped
+    pub stage: String,
+    pub message: String,
+    pub attempts: u32,
+    pub errno: Option<i64>,
+    pub order_id: Option<String>,
+    pub ptoken: Option<String>,
+    pub updated_ms: i64,
+}
+
+pub struct BuyEngine {
+    status: RwLock<BuyStatus>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl BuyEngine {
+    pub fn new() -> Self {
+        Self {
+            status: RwLock::new(BuyStatus {
+                stage: "idle".into(),
+                ..Default::default()
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn snapshot(&self) -> BuyStatus {
+        self.status.read().clone()
+    }
+
+    pub fn reset(&self) {
+        self.cancel.store(false, Ordering::SeqCst);
+        *self.status.write() = BuyStatus {
+            running: true,
+            stage: "waiting".into(),
+            message: "准备启动".into(),
+            ..Default::default()
+        };
+    }
+
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let mut s = self.status.write();
+        if s.running {
+            s.running = false;
+            s.stage = "stopped".into();
+            s.message = "已手动停止".into();
+        }
+    }
+
+    pub fn set(&self, stage: &str, message: String, errno: Option<i64>, attempts: u32, order_id: Option<String>, ptoken: Option<String>) {
+        let mut s = self.status.write();
+        s.stage = stage.to_string();
+        s.message = message;
+        s.errno = errno;
+        s.attempts = attempts;
+        if order_id.is_some() {
+            s.order_id = order_id;
+        }
+        if ptoken.is_some() {
+            s.ptoken = ptoken;
+        }
+        s.running = !matches!(stage, "success" | "failed" | "stopped");
+        s.updated_ms = crate::ntp::system_now_ms() as i64;
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for BuyEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BuyOutcome {
+    pub ok: bool,
+    pub errno: i64,
+    pub message: String,
+    pub order_id: Option<String>,
+    pub attempts: u32,
+}
+
+/// 终态错误：命中即不再重试
+fn terminal_rule(errno: i64) -> Option<(&'static str, &'static str)> {
+    match errno {
+        100003 => Some(("success", "该项目每人限购1张，已存在购买订单")),
+        100048 => Some(("success", "有尚未完成订单，可去订单列表继续支付")),
+        100079 => Some(("success", "有重复订单")),
+        100039 => Some(("success", "活动已结束（收摊）")),
+        -101 => Some(("failed", "未登录或登录状态失效，请重新扫码登录")),
+        -111 => Some(("failed", "csrf 校验失败（bili_jct 失效），请重新登录")),
+        -352 => Some(("failed", "触发 B 站风控校验，请更换网络或稍后再试")),
+        100044 => Some(("failed", "需要完成人机验证，请先在官方 App/网页完成验证")),
+        100041 => Some(("failed", "未开售就请求，账号可能被临时封禁")),
+        _ => None,
+    }
+}
+
+pub fn extract_order_id(v: &Value) -> Option<String> {
+    let oid = v.pointer("/data/orderId")?;
+    match oid {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => {
+            let n = n.as_i64().unwrap_or(0);
+            if n > 0 {
+                Some(n.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn buyer_info_array(v: &Value) -> Value {
+    match v {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!([])),
+        _ => v.clone(),
+    }
+}
+
+pub async fn run_buy(
+    client: Arc<BiliClient>,
+    time: TimeEngine,
+    task: BuyTask,
+    engine: Arc<BuyEngine>,
+) -> BuyOutcome {
+    let buyer_arr = buyer_info_array(&task.buyer_info);
+    let buyer_str = serde_json::to_string(&buyer_arr).unwrap_or_else(|_| "[]".into());
+    let deliver_str = match &task.deliver_info {
+        Value::String(s) => s.clone(),
+        v => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+    };
+
+    // 等待开抢时刻
+    if task.start_at_ms > 0 {
+        loop {
+            if engine.cancelled() {
+                engine.set("stopped", "已手动停止".into(), None, 0, None, None);
+                return BuyOutcome { ok: false, errno: -1, message: "stopped".into(), order_id: None, attempts: 0 };
+            }
+            let now = time.now_ms();
+            let remain = task.start_at_ms as f64 - now;
+            if remain <= 0.0 {
+                break;
+            }
+            let stage = format!("等待开抢（{:.0} 秒）", (remain / 1000.0).ceil());
+            engine.set("waiting", stage, None, 0, None, None);
+            let sleep = remain.min(200.0).max(1.0);
+            tokio::time::sleep(Duration::from_millis(sleep as u64)).await;
+        }
+    }
+
+    let retry_limit = task.retry_limit.max(1);
+    let mut backoff_ms: u64 = 0;
+    let mut last_errno: i64 = -1;
+    let mut last_msg = String::from("尚未尝试");
+
+    for attempt in 1..=retry_limit {
+        if engine.cancelled() {
+            engine.set("stopped", "已手动停止".into(), Some(last_errno), attempt - 1, None, None);
+            return BuyOutcome { ok: false, errno: last_errno, message: "stopped".into(), order_id: None, attempts: attempt - 1 };
+        }
+
+        // 1) prepare
+        engine.set("prepare", "订单准备".into(), None, attempt, None, None);
+        let prepare_payload = json!({
+            "count": task.count,
+            "screen_id": task.screen_id,
+            "order_type": if task.order_type == 0 { 1 } else { task.order_type },
+            "project_id": task.project_id,
+            "sku_id": task.sku_id,
+            "buyer_info": buyer_arr,
+            "ignoreRequestLimit": true,
+            "ticket_agent": "",
+            "token": "",
+            "newRisk": true,
+            "requestSource": "neul-next",
+        });
+
+        let prep = match client.prepare(task.project_id, &prepare_payload).await {
+            Ok(v) => v,
+            Err(e) => {
+                last_msg = e;
+                last_errno = -1;
+                engine.set("prepare", last_msg.clone(), Some(last_errno), attempt, None, None);
+                tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
+                continue;
+            }
+        };
+
+        let prep_errno = errno_of(&prep);
+        if prep_errno != 0 {
+            last_errno = prep_errno;
+            last_msg = format!("订单准备失败 [{}] {}", prep_errno, msg_of(&prep));
+            engine.set("prepare", last_msg.clone(), Some(prep_errno), attempt, None, None);
+            if let Some((stage, m)) = terminal_rule(prep_errno) {
+                engine.set(stage, m.into(), Some(prep_errno), attempt, None, None);
+                return BuyOutcome { ok: stage == "success", errno: prep_errno, message: m.into(), order_id: None, attempts: attempt };
+            }
+            tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
+            continue;
+        }
+
+        let order_token = prep
+            .pointer("/data/token")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ptoken = prep
+            .pointer("/data/ptoken")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .replace('=', "");
+        if order_token.is_empty() {
+            last_msg = "订单准备未返回有效 token".into();
+            last_errno = -2;
+            engine.set("prepare", last_msg.clone(), Some(last_errno), attempt, None, Some(ptoken));
+            tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
+            continue;
+        }
+
+        // 2) createV2
+        engine.set("create", "创建订单".into(), None, attempt, None, Some(ptoken.clone()));
+        let now_ms = time.now_ms_i64();
+        let create_payload = json!({
+            "project_id": task.project_id,
+            "screen_id": task.screen_id,
+            "sku_id": task.sku_id,
+            "count": task.count,
+            "order_type": if task.order_type == 0 { 1 } else { task.order_type },
+            "pay_money": task.pay_money,
+            "buyer_info": buyer_str,
+            "deliver_info": deliver_str,
+            "again": 1,
+            "token": order_token,
+            "timestamp": now_ms,
+            "newRisk": true,
+            "requestSource": "neul-next",
+            "ptoken": ptoken,
+            "orderCreateUrl": "https://show.bilibili.com/api/ticket/order/createV2",
+        });
+
+        let created = match client.create_order(task.project_id, &ptoken, &create_payload).await {
+            Ok(v) => v,
+            Err(e) => {
+                last_msg = e;
+                last_errno = -1;
+                engine.set("create", last_msg.clone(), Some(last_errno), attempt, None, None);
+                tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
+                continue;
+            }
+        };
+
+        let errno = errno_of(&created);
+        let msg = msg_of(&created);
+        last_errno = errno;
+        last_msg = format!("[{}] {}", errno, if msg.is_empty() { "无消息".to_string() } else { msg.clone() });
+        let order_id = extract_order_id(&created);
+
+        if errno == 0 && !msg.contains("defaultBBR") {
+            engine.set("success", "创建订单成功".into(), Some(0), attempt, order_id.clone(), Some(ptoken));
+            return BuyOutcome {
+                ok: true,
+                errno: 0,
+                message: "创建订单成功".into(),
+                order_id,
+                attempts: attempt,
+            };
+        }
+
+        if let Some((stage, m)) = terminal_rule(errno) {
+            engine.set(stage, m.into(), Some(errno), attempt, order_id.clone(), Some(ptoken));
+            return BuyOutcome {
+                ok: stage == "success",
+                errno,
+                message: m.into(),
+                order_id,
+                attempts: attempt,
+            };
+        }
+
+        // 429 / 412 → 指数退避
+        if errno == 429 || errno == 412 {
+            backoff_ms = if backoff_ms == 0 { 800 } else { (backoff_ms * 2).min(4000) };
+            engine.set("create", format!("触发限流，等待 {} ms", backoff_ms), Some(errno), attempt, None, Some(ptoken));
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            continue;
+        }
+        backoff_ms = 0;
+
+        engine.set("create", format!("重试中：{}", last_msg), Some(errno), attempt, None, Some(ptoken));
+        tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
+    }
+
+    engine.set("failed", format!("重试 {} 次仍未成功：{}", retry_limit, last_msg), Some(last_errno), retry_limit, None, None);
+    BuyOutcome {
+        ok: false,
+        errno: last_errno,
+        message: last_msg,
+        order_id: None,
+        attempts: retry_limit,
+    }
+}
