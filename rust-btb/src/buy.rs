@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +60,7 @@ pub struct BuyStatus {
 
 pub struct BuyEngine {
     status: RwLock<BuyStatus>,
+    runs: RwLock<HashMap<String, BuyStatus>>,
     cancel: Arc<AtomicBool>,
     logs: Arc<LogBuffer>,
 }
@@ -70,6 +72,7 @@ impl BuyEngine {
                 stage: "idle".into(),
                 ..Default::default()
             }),
+            runs: RwLock::new(HashMap::new()),
             cancel: Arc::new(AtomicBool::new(false)),
             logs: Arc::new(LogBuffer::new()),
         }
@@ -85,12 +88,113 @@ impl BuyEngine {
 
     pub fn reset(&self) {
         self.cancel.store(false, Ordering::SeqCst);
+        self.runs.write().clear();
         *self.status.write() = BuyStatus {
             running: true,
             stage: "waiting".into(),
             message: "准备启动".into(),
             ..Default::default()
         };
+    }
+
+    /// 多账号：为某个账号登记一条独立状态
+    pub fn start_run(&self, key: &str, label: &str) {
+        let mut runs = self.runs.write();
+        runs.insert(
+            key.to_string(),
+            BuyStatus {
+                running: true,
+                stage: "waiting".into(),
+                message: format!("{label} 准备启动"),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn runs_snapshot(&self) -> Vec<(String, BuyStatus)> {
+        let mut v: Vec<(String, BuyStatus)> = self.runs.read().iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// 更新某个账号的运行状态，并把多账号状态聚合成一份给 UI
+    pub fn set_run(&self, key: &str, stage: &str, message: String, errno: Option<i64>, attempts: u32, order_id: Option<String>, ptoken: Option<String>) {
+        {
+            let mut runs = self.runs.write();
+            let e = runs.entry(key.to_string()).or_default();
+            e.stage = stage.to_string();
+            e.message = message.clone();
+            e.errno = errno;
+            e.attempts = attempts;
+            if order_id.is_some() {
+                e.order_id = order_id;
+            }
+            if ptoken.is_some() {
+                e.ptoken = ptoken;
+            }
+            e.running = !matches!(stage, "success" | "failed" | "stopped");
+            e.updated_ms = crate::ntp::system_now_ms() as i64;
+        }
+        let line = if message.is_empty() {
+            format!("[{key}] [{stage}] #{attempts}")
+        } else {
+            format!("[{key}] [{stage}] #{attempts} {message}")
+        };
+        self.logs.push(line);
+        self.recompute();
+    }
+
+    fn recompute(&self) {
+        let runs = self.runs.read();
+        if runs.is_empty() {
+            return;
+        }
+        let mut agg = BuyStatus {
+            running: false,
+            stage: "idle".into(),
+            ..Default::default()
+        };
+        let mut any_running = false;
+        let mut any_success = false;
+        let mut any_failed = false;
+        let mut parts: Vec<String> = Vec::new();
+        let mut first_running_stage = String::new();
+        for (k, s) in runs.iter() {
+            if s.running {
+                any_running = true;
+                if first_running_stage.is_empty() {
+                    first_running_stage = s.stage.clone();
+                }
+            }
+            if s.stage == "success" {
+                any_success = true;
+            }
+            if s.stage == "failed" {
+                any_failed = true;
+            }
+            agg.attempts = agg.attempts.max(s.attempts);
+            if agg.order_id.is_none() {
+                agg.order_id = s.order_id.clone();
+            }
+            if agg.errno.is_none() {
+                agg.errno = s.errno;
+            }
+            let brief = if s.message.is_empty() { s.stage.clone() } else { s.message.clone() };
+            parts.push(format!("{}: {}", k, brief));
+        }
+        agg.running = any_running;
+        agg.stage = if any_success {
+            "success".into()
+        } else if any_running {
+            first_running_stage
+        } else if any_failed {
+            "failed".into()
+        } else {
+            "stopped".into()
+        };
+        agg.message = parts.join(" ｜ ");
+        agg.updated_ms = crate::ntp::system_now_ms() as i64;
+        *self.status.write() = agg;
     }
 
     pub fn stop(&self) {
@@ -104,26 +208,7 @@ impl BuyEngine {
     }
 
     pub fn set(&self, stage: &str, message: String, errno: Option<i64>, attempts: u32, order_id: Option<String>, ptoken: Option<String>) {
-        let mut s = self.status.write();
-        s.stage = stage.to_string();
-        s.message = message;
-        s.errno = errno;
-        s.attempts = attempts;
-        if order_id.is_some() {
-            s.order_id = order_id;
-        }
-        if ptoken.is_some() {
-            s.ptoken = ptoken;
-        }
-        s.running = !matches!(stage, "success" | "failed" | "stopped");
-        s.updated_ms = crate::ntp::system_now_ms() as i64;
-        let line = if s.message.is_empty() {
-            format!("[{}] #{}", s.stage, s.attempts)
-        } else {
-            format!("[{}] #{} {}", s.stage, s.attempts, s.message)
-        };
-        drop(s);
-        self.logs.push(line);
+        self.set_run("default", stage, message, errno, attempts, order_id, ptoken);
     }
 
     pub fn cancelled(&self) -> bool {
@@ -191,6 +276,18 @@ pub async fn run_buy(
     task: BuyTask,
     engine: Arc<BuyEngine>,
 ) -> BuyOutcome {
+    run_buy_for(client, time, task, engine, "default").await
+}
+
+pub async fn run_buy_for(
+    client: Arc<BiliClient>,
+    time: TimeEngine,
+    task: BuyTask,
+    engine: Arc<BuyEngine>,
+    run_id: &str,
+) -> BuyOutcome {
+    let rid = run_id.to_string();
+    let run_id = rid.as_str();
     let buyer_arr = buyer_info_array(&task.buyer_info);
     let buyer_str = serde_json::to_string(&buyer_arr).unwrap_or_else(|_| "[]".into());
     let deliver_str = match &task.deliver_info {
@@ -202,7 +299,7 @@ pub async fn run_buy(
     if task.start_at_ms > 0 {
         loop {
             if engine.cancelled() {
-                engine.set("stopped", "已手动停止".into(), None, 0, None, None);
+                engine.set_run(run_id, "stopped", "已手动停止".into(), None, 0, None, None);
                 return BuyOutcome { ok: false, errno: -1, message: "stopped".into(), order_id: None, attempts: 0 };
             }
             let now = time.now_ms();
@@ -211,7 +308,7 @@ pub async fn run_buy(
                 break;
             }
             let stage = format!("等待开抢（{:.0} 秒）", (remain / 1000.0).ceil());
-            engine.set("waiting", stage, None, 0, None, None);
+            engine.set_run(run_id, "waiting", stage, None, 0, None, None);
             let sleep = remain.min(200.0).max(1.0);
             tokio::time::sleep(Duration::from_millis(sleep as u64)).await;
         }
@@ -224,12 +321,12 @@ pub async fn run_buy(
 
     for attempt in 1..=retry_limit {
         if engine.cancelled() {
-            engine.set("stopped", "已手动停止".into(), Some(last_errno), attempt - 1, None, None);
+            engine.set_run(run_id, "stopped", "已手动停止".into(), Some(last_errno), attempt - 1, None, None);
             return BuyOutcome { ok: false, errno: last_errno, message: "stopped".into(), order_id: None, attempts: attempt - 1 };
         }
 
         // 1) prepare
-        engine.set("prepare", "订单准备".into(), None, attempt, None, None);
+        engine.set_run(run_id, "prepare", "订单准备".into(), None, attempt, None, None);
         let prepare_payload = json!({
             "count": task.count,
             "screen_id": task.screen_id,
@@ -249,7 +346,7 @@ pub async fn run_buy(
             Err(e) => {
                 last_msg = e;
                 last_errno = -1;
-                engine.set("prepare", last_msg.clone(), Some(last_errno), attempt, None, None);
+                engine.set_run(run_id, "prepare", last_msg.clone(), Some(last_errno), attempt, None, None);
                 tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
                 continue;
             }
@@ -259,9 +356,9 @@ pub async fn run_buy(
         if prep_errno != 0 {
             last_errno = prep_errno;
             last_msg = format!("订单准备失败 [{}] {}", prep_errno, msg_of(&prep));
-            engine.set("prepare", last_msg.clone(), Some(prep_errno), attempt, None, None);
+            engine.set_run(run_id, "prepare", last_msg.clone(), Some(prep_errno), attempt, None, None);
             if let Some((stage, m)) = terminal_rule(prep_errno) {
-                engine.set(stage, m.into(), Some(prep_errno), attempt, None, None);
+                engine.set_run(run_id, stage, m.into(), Some(prep_errno), attempt, None, None);
                 return BuyOutcome { ok: stage == "success", errno: prep_errno, message: m.into(), order_id: None, attempts: attempt };
             }
             tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
@@ -281,13 +378,13 @@ pub async fn run_buy(
         if order_token.is_empty() {
             last_msg = "订单准备未返回有效 token".into();
             last_errno = -2;
-            engine.set("prepare", last_msg.clone(), Some(last_errno), attempt, None, Some(ptoken));
+            engine.set_run(run_id, "prepare", last_msg.clone(), Some(last_errno), attempt, None, Some(ptoken));
             tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
             continue;
         }
 
         // 2) createV2
-        engine.set("create", "创建订单".into(), None, attempt, None, Some(ptoken.clone()));
+        engine.set_run(run_id, "create", "创建订单".into(), None, attempt, None, Some(ptoken.clone()));
         let now_ms = time.now_ms_i64();
         let create_payload = json!({
             "project_id": task.project_id,
@@ -312,7 +409,7 @@ pub async fn run_buy(
             Err(e) => {
                 last_msg = e;
                 last_errno = -1;
-                engine.set("create", last_msg.clone(), Some(last_errno), attempt, None, None);
+                engine.set_run(run_id, "create", last_msg.clone(), Some(last_errno), attempt, None, None);
                 tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
                 continue;
             }
@@ -325,7 +422,7 @@ pub async fn run_buy(
         let order_id = extract_order_id(&created);
 
         if errno == 0 && !msg.contains("defaultBBR") {
-            engine.set("success", "创建订单成功".into(), Some(0), attempt, order_id.clone(), Some(ptoken));
+            engine.set_run(run_id, "success", "创建订单成功".into(), Some(0), attempt, order_id.clone(), Some(ptoken));
             return BuyOutcome {
                 ok: true,
                 errno: 0,
@@ -336,7 +433,7 @@ pub async fn run_buy(
         }
 
         if let Some((stage, m)) = terminal_rule(errno) {
-            engine.set(stage, m.into(), Some(errno), attempt, order_id.clone(), Some(ptoken));
+            engine.set_run(run_id, stage, m.into(), Some(errno), attempt, order_id.clone(), Some(ptoken));
             return BuyOutcome {
                 ok: stage == "success",
                 errno,
@@ -349,17 +446,17 @@ pub async fn run_buy(
         // 429 / 412 → 指数退避
         if errno == 429 || errno == 412 {
             backoff_ms = if backoff_ms == 0 { 800 } else { (backoff_ms * 2).min(4000) };
-            engine.set("create", format!("触发限流，等待 {} ms", backoff_ms), Some(errno), attempt, None, Some(ptoken));
+            engine.set_run(run_id, "create", format!("触发限流，等待 {} ms", backoff_ms), Some(errno), attempt, None, Some(ptoken));
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             continue;
         }
         backoff_ms = 0;
 
-        engine.set("create", format!("重试中：{}", last_msg), Some(errno), attempt, None, Some(ptoken));
+        engine.set_run(run_id, "create", format!("重试中：{}", last_msg), Some(errno), attempt, None, Some(ptoken));
         tokio::time::sleep(Duration::from_millis(task.interval_ms)).await;
     }
 
-    engine.set("failed", format!("重试 {} 次仍未成功：{}", retry_limit, last_msg), Some(last_errno), retry_limit, None, None);
+    engine.set_run(run_id, "failed", format!("重试 {} 次仍未成功：{}", retry_limit, last_msg), Some(last_errno), retry_limit, None, None);
     BuyOutcome {
         ok: false,
         errno: last_errno,

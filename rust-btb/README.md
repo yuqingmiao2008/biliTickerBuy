@@ -17,7 +17,8 @@ Android APK（`android-rust/`）里通过 JNI 启动的就是这个 crate：本�
 | 开抢时间对齐（NTP 校准后的毫秒时刻等待） | `src/buy.rs` | ✅ |
 | 独立版 UI（账号/项目/配置/回流监控/运行/日志，原样移植自 android-standalone） | `src/ui.html` + `src/server.rs` | ✅ |
 | ctoken / 页面风控盾（Python 的 PageGate） | — | ❌ 未移植 |
-| 代理池 / 多账号并发 | — | ❌ 未移植 |
+| 多账号并发（每个账号独立 cookie 同时开抢） | `src/buy.rs` + `/api/start` | ✅ |
+| 代理池 | — | ❌ 未移植 |
 | 支付跳转（getPayParam） | `src/bili.rs::pay_param` | 🟡 只封装了接口 |
 
 ## 接口

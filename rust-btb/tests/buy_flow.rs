@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use btb_core::bili::{merge_cookies, BiliClient, Endpoints};
-use btb_core::buy::{run_buy, BuyEngine, BuyTask};
+use btb_core::buy::{run_buy, run_buy_for, BuyEngine, BuyTask};
 use btb_core::ntp::TimeEngine;
 
 struct MockState {
@@ -190,4 +190,31 @@ async fn buy_respects_start_time() {
     let out = run_buy(c, time, task, engine.clone()).await;
     assert!(out.ok);
     assert!(t0.elapsed().as_millis() >= 280, "应等到开抢时刻");
+}
+
+
+#[tokio::test]
+async fn multi_account_runs_concurrently() {
+    let (base, st) = spawn_mock("ok").await;
+    let time = TimeEngine::new();
+    let engine = Arc::new(BuyEngine::new());
+    engine.reset();
+    engine.start_run("u1", "账号A");
+    engine.start_run("u2", "账号B");
+
+    let c1 = Arc::new(client_for(&base));
+    let c2 = Arc::new(client_for(&base));
+    let (r1, r2) = tokio::join!(
+        run_buy_for(c1, time.clone(), task_for(), engine.clone(), "u1"),
+        run_buy_for(c2, time.clone(), task_for(), engine.clone(), "u2"),
+    );
+    assert!(r1.ok && r2.ok);
+    let runs = engine.runs_snapshot();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|(_, s)| s.stage == "success"));
+    // 全局第一次 create 失败一次，之后都成功：2 个账号共 3 次
+    assert_eq!(st.creates.load(Ordering::SeqCst), 3);
+    let agg = engine.snapshot();
+    assert_eq!(agg.stage, "success");
+    assert!(agg.order_id.is_some());
 }

@@ -439,6 +439,13 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
             "hits": state.monitor.hits.load(Ordering::SeqCst),
             "last": state.monitor.last.read().clone(),
         },
+        "runs": state.buy.runs_snapshot().iter().map(|(uid, r)| {
+            let name = snap.accounts.iter().find(|a| &a.uid == uid).map(|a| a.name.clone()).unwrap_or_else(|| uid.clone());
+            serde_json::json!({
+                "uid": uid, "name": name, "stage": r.stage, "message": r.message,
+                "attempts": r.attempts, "order_id": r.order_id, "running": r.running,
+            })
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -568,6 +575,25 @@ async fn api_start(State(state): State<AppState>, Json(body): Json<Value>) -> Js
         Ok(t) => t,
         Err(e) => return Json(serde_json::json!({ "ok": false, "error": e })),
     };
+    let multi = body.get("multi_account").and_then(|v| v.as_bool()).unwrap_or(false);
+    let accounts = state.store.snapshot().accounts;
+    if multi && accounts.len() > 1 {
+        state.buy.reset();
+        let mut names = Vec::new();
+        for a in accounts {
+            let client = Arc::new(BiliClient::new(Endpoints::from_env(), a.cookie_str.clone()));
+            state.buy.start_run(&a.uid, &a.name);
+            names.push(a.name.clone());
+            let task2 = task.clone();
+            let eng = state.buy.clone();
+            let tm = state.time.clone();
+            let key = a.uid.clone();
+            tokio::spawn(async move {
+                let _ = crate::buy::run_buy_for(client, tm, task2, eng, &key).await;
+            });
+        }
+        return Json(serde_json::json!({ "ok": true, "tasks": names, "multi": true }));
+    }
     state.buy.reset();
     let client = state.bili.clone();
     let time = state.time.clone();
